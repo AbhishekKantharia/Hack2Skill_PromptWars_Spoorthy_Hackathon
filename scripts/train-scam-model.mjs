@@ -356,8 +356,35 @@ function predictFromModels(vec, models) {
   return { predictedClass: bestClass, probs: normalized, rawProbs };
 }
 
+function loadLocalFeedbackDataset() {
+  const feedbackPath = path.resolve(process.cwd(), 'data', 'feedback.jsonl');
+  if (!fs.existsSync(feedbackPath)) return [];
+  const raw = fs.readFileSync(feedbackPath, 'utf8');
+  const rows = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (
+        parsed &&
+        CLASSES.includes(parsed.label) &&
+        typeof parsed.text === 'string' &&
+        parsed.text.trim().length > 5
+      ) {
+        rows.push({ label: parsed.label, text: parsed.text.trim() });
+      }
+    } catch {
+      // Skip malformed line
+    }
+  }
+  return rows;
+}
+
 function main() {
-  const shuffled = deterministicShuffle(DATASET);
+  const localFeedback = loadLocalFeedbackDataset();
+  const combinedDataset = [...DATASET, ...localFeedback];
+  const shuffled = deterministicShuffle(combinedDataset);
   const splitIdx = Math.floor(shuffled.length * 0.8);
   const trainSet = shuffled.slice(0, splitIdx);
   const valSet = shuffled.slice(splitIdx);
@@ -396,8 +423,8 @@ function main() {
   const recall = binaryTp / Math.max(1, binaryTp + binaryFn);
   const binaryF1 = Number(((2 * precision * recall) / Math.max(1e-9, precision + recall)).toFixed(4));
 
-  // 2. Train final production artifact on full labeled dataset
-  const full = buildVocabularyAndIdf(DATASET);
+  // 2. Train final production artifact on full labeled dataset (base + local machine feedback)
+  const full = buildVocabularyAndIdf(combinedDataset);
   const fullVectors = full.parsed.map((p) => ({
     label: p.label,
     vec: vectorize(p.feats, full.featIndex, full.idf),
@@ -411,7 +438,8 @@ function main() {
   const artifact = {
     modelType: 'TF-IDF + L2-Regularized One-vs-Rest Logistic Regression',
     trainedAt: new Date().toISOString(),
-    datasetSize: DATASET.length,
+    datasetSize: combinedDataset.length,
+    localFeedbackSamplesUsed: localFeedback.length,
     validationSplitSize: valSet.length,
     metrics: {
       heldOutMultiClassAccuracy: valAccuracy,
