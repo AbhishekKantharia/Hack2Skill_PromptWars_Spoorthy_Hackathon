@@ -1,0 +1,114 @@
+import { describe, expect, it } from 'vitest';
+import { detectBrandImpersonation, detectDisplayNameBrandSpoof } from '@/lib/brands';
+import { analyzeEmailHeaders } from '@/lib/email-forensics';
+import { THREAT_PRESETS } from '@/lib/presets';
+import { runBuiltInScamAnalysis } from '@/lib/scam-engine';
+import { analyzeUrlStatic, isPrivateOrReservedIp } from '@/lib/url-analyzer';
+
+describe('Brand & Lookalike Detection', () => {
+  it('detects typosquatting, combosquatting, subdomain tricks, and Cyrillic homoglyphs', () => {
+    const leet = detectBrandImpersonation('login-micros0ft-auth.support');
+    expect(leet?.impersonatedBrand).toBe('Microsoft');
+
+    const combo = detectBrandImpersonation('hdfc-kyc-verify-portal.top');
+    expect(combo?.impersonatedBrand).toBe('HDFC Bank');
+    expect(combo?.technique).toBe('combosquatting');
+
+    const sub = detectBrandImpersonation('paypal.com.account-verify.xyz');
+    expect(sub?.impersonatedBrand).toBe('PayPal');
+    expect(sub?.technique).toBe('subdomain_trick');
+
+    const homoglyph = detectBrandImpersonation('раypal-security.com');
+    expect(homoglyph?.impersonatedBrand).toBe('PayPal');
+    expect(homoglyph?.technique).toBe('homoglyph');
+  });
+
+  it('does not flag genuine official brand domains', () => {
+    expect(detectBrandImpersonation('www.hdfcbank.com')).toBeUndefined();
+    expect(detectBrandImpersonation('accounts.google.com')).toBeUndefined();
+    expect(detectBrandImpersonation('onlinesbi.sbi')).toBeUndefined();
+  });
+
+  it('detects email display-name brand spoofing', () => {
+    const spoof = detectDisplayNameBrandSpoof('PayPal Security Center', 'mail-billing-verify.xyz');
+    expect(spoof?.impersonatedBrand).toBe('PayPal');
+    expect(spoof?.technique).toBe('display_name_spoof');
+
+    const legitimate = detectDisplayNameBrandSpoof('PayPal Security', 'paypal.com');
+    expect(legitimate).toBeUndefined();
+  });
+});
+
+describe('URL Analyzer & SSRF Guard', () => {
+  it('flags raw IP, @ userinfo tricks, and executable installers', () => {
+    const ipUrl = analyzeUrlStatic('http://198.51.100.42/sbi-login');
+    expect(ipUrl.riskScore).toBeGreaterThanOrEqual(45);
+
+    const atTrick = analyzeUrlStatic('https://paypal.com@evil-portal.top/signin');
+    expect(atTrick.riskScore).toBeGreaterThanOrEqual(60);
+
+    const apkUrl = analyzeUrlStatic('https://rewards-claim.xyz/app/kyc-update.apk');
+    expect(apkUrl.riskScore).toBeGreaterThanOrEqual(65);
+  });
+
+  it('protects internal and loopback addresses from live probing', () => {
+    expect(isPrivateOrReservedIp('127.0.0.1')).toBe(true);
+    expect(isPrivateOrReservedIp('localhost')).toBe(true);
+    expect(isPrivateOrReservedIp('169.254.169.254')).toBe(true);
+    expect(isPrivateOrReservedIp('192.168.1.10')).toBe(true);
+    expect(isPrivateOrReservedIp('10.0.0.5')).toBe(true);
+    expect(isPrivateOrReservedIp('8.8.8.8')).toBe(false);
+  });
+});
+
+describe('Email Header Forensics', () => {
+  it('flags SPF/DMARC failures and Reply-To mismatch', () => {
+    const forensics = analyzeEmailHeaders(`
+From: "HDFC Alerts" <notice@hdfc-verify-desk.xyz>
+Reply-To: collect-otp99@gmail.com
+Return-Path: <bounce@mail.ru>
+Authentication-Results: spf=fail; dkim=none; dmarc=fail
+    `);
+
+    expect(forensics.present).toBe(true);
+    expect(forensics.spfStatus).toBe('fail');
+    expect(forensics.dmarcStatus).toBe('fail');
+    expect(forensics.mismatches.length).toBeGreaterThanOrEqual(2);
+    expect(forensics.headerRiskScore).toBeGreaterThanOrEqual(70);
+  });
+});
+
+describe('End-to-End Scam Engine Across All 5 Threat Channels + Safe Baseline', () => {
+  it('accurately scores all built-in presets with valid non-overlapping highlight offsets', () => {
+    for (const preset of THREAT_PRESETS) {
+      const result = runBuiltInScamAnalysis({
+        content: preset.content,
+        channel: 'auto',
+        emailHeaders: preset.emailHeaders,
+        senderInfo: preset.senderInfo,
+      });
+
+      if (preset.expectedTier === 'safe') {
+        expect(result.riskTier).toBe('safe');
+        expect(result.riskScore).toBeLessThan(22);
+      } else {
+        expect(['high', 'critical']).toContain(result.riskTier);
+        expect(result.riskScore).toBeGreaterThanOrEqual(45);
+        expect(result.redFlags.length).toBeGreaterThan(0);
+      }
+
+      // Verify every highlight slice matches content exactly and has zero overlap
+      const sorted = [...result.highlights].sort((a, b) => a.start - b.start);
+      for (let i = 0; i < sorted.length; i++) {
+        const h = sorted[i];
+        expect(preset.content.slice(h.start, h.end)).toBe(h.text);
+        if (i > 0) {
+          expect(h.start).toBeGreaterThanOrEqual(sorted[i - 1].end);
+        }
+      }
+
+      expect(result.guidance.immediateChecklist.length).toBeGreaterThan(0);
+      expect(result.guidance.safeReplyTemplates.length).toBeGreaterThan(0);
+    }
+  });
+});
