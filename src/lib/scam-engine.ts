@@ -3,6 +3,7 @@ import {
   analyzeEmailHeaders,
   extractInlineHeadersFromText,
 } from '@/lib/email-forensics';
+import { runTrainedScamClassifier } from '@/lib/ml-classifier';
 import {
   analyzeUrlStatic,
   extractUrlsWithOffsets,
@@ -21,6 +22,7 @@ import type {
   ScamAnalysisResult,
   ScamCategory,
   Severity,
+  TransformerNeuralOutput,
   UrlForensicReport,
 } from '@/types/scam';
 
@@ -39,7 +41,6 @@ interface SignalRule {
 }
 
 const SIGNAL_RULES: SignalRule[] = [
-  // Urgency & Coercion
   {
     id: 'urgency-deadline',
     title: 'Artificial Time Pressure',
@@ -88,8 +89,6 @@ const SIGNAL_RULES: SignalRule[] = [
       'Mimics police, customs, or courts to intimidate targets into secrecy and coerced transfers ("digital arrest" extortion).',
     scamHint: 'Extortion / Digital Arrest',
   },
-
-  // Financial & Credential Harvesting Traps
   {
     id: 'credential-otp-harvest',
     title: 'Sensitive Credential / OTP / CVV Request',
@@ -137,8 +136,6 @@ const SIGNAL_RULES: SignalRule[] = [
       'Requests upfront fees, gift card PINs, or direct UPI/QR transfers — legitimate prizes, refunds, and employers never charge upfront fees.',
     scamHint: 'Fake Offer / Advance-Fee Scam',
   },
-
-  // Fake Offers & Investment / Job Scams
   {
     id: 'unrealistic-job-task-offer',
     title: 'Unrealistic Work-From-Home / Task Income Lure',
@@ -187,8 +184,6 @@ const SIGNAL_RULES: SignalRule[] = [
       'No legitimate financial product guarantees risk-free or multiplied daily returns.',
     scamHint: 'Crypto / Investment Fraud',
   },
-
-  // Social Engineering & Secrecy
   {
     id: 'secrecy-isolation',
     title: 'Secrecy & Anti-Verification Directive',
@@ -317,151 +312,134 @@ function resolveNonOverlappingHighlights(spans: HighlightedSpan[]): HighlightedS
   return accepted;
 }
 
-function buildKillChain(
-  category: ScamCategory,
-  urls: UrlForensicReport[],
-  effectiveChannel: EffectiveChannel
-): KillChainStep[] {
-  const hasUrl = urls.length > 0;
-  const firstHost = urls[0]?.hostname ?? 'a scammer-controlled portal';
+function buildDynamicKillChain(params: {
+  category: ScamCategory;
+  urls: UrlForensicReport[];
+  redFlags: RedFlag[];
+  tactics: PsychologicalTactic[];
+  effectiveChannel: EffectiveChannel;
+}): KillChainStep[] {
+  const { category, urls, redFlags, tactics, effectiveChannel } = params;
+  const riskyUrl = urls.find((u) => u.riskScore >= 25);
+  const impersonated = urls.find((u) => u.brandMatch)?.brandMatch;
+  const topTactic = tactics[0];
+  const hasRemoteTool = redFlags.some((f) => f.id.includes('remote-access'));
+  const hasOtpOrCred = redFlags.some((f) => f.id.includes('credential-otp') || riskyUrl?.pageHtml?.hasPasswordInput);
+  const hasPaymentTrap = redFlags.some((f) => f.id.includes('advance-fee') || f.id.includes('task-offer'));
 
-  switch (category) {
-    case 'Credential Phishing':
-    case 'Fraudulent Website / Lookalike':
-      return [
-        {
-          stepNumber: 1,
-          stage: 'Hook & Impersonation',
-          attackerGoal: `Pose as a trusted institution via ${effectiveChannel === 'email' ? 'spoofed email' : 'urgent alert'} to gain instant credibility.`,
-          ifVictimComplies: 'Victim trusts the branding or fear trigger and stops checking sender authenticity.',
-        },
-        {
-          stepNumber: 2,
-          stage: 'Deceptive Routing',
-          attackerGoal: hasUrl
-            ? `Funnel the victim onto lookalike host "${firstHost}" instead of the official domain.`
-            : 'Pressure victim into clicking an unverified link or entering details.',
-          ifVictimComplies: 'Credentials, card details, or OTPs are captured in real time by attacker infrastructure.',
-        },
-        {
-          stepNumber: 3,
-          stage: 'Session / Account Takeover',
-          attackerGoal: 'Replay stolen login credentials + OTP immediately to bypass 2FA.',
-          ifVictimComplies: 'Unauthorized funds transfer, SIM/account lockout, and password reset.',
-        },
-        {
-          stepNumber: 4,
-          stage: 'Financial Extraction',
-          attackerGoal: 'Rapidly drain funds or abuse the compromised account to target your contacts.',
-          ifVictimComplies: 'Irreversible financial loss unless bank fraud team freezes the transaction immediately.',
-        },
-      ];
-    case 'Job / Task Scam':
-    case 'Fake Offer / Advance-Fee Scam':
-    case 'Crypto / Investment Fraud':
-      return [
-        {
-          stepNumber: 1,
-          stage: 'Unrealistic Windfall Bait',
-          attackerGoal: 'Promise effortless daily income, a luxury prize, or risk-free returns.',
-          ifVictimComplies: 'Victim initiates conversation on Telegram/WhatsApp or clicks claim link.',
-        },
-        {
-          stepNumber: 2,
-          stage: 'Trust Conditioning',
-          attackerGoal: 'Use fake dashboards, group social proof, or tiny initial payouts to lower skepticism.',
-          ifVictimComplies: 'Victim believes the scheme is genuine and commits larger amounts.',
-        },
-        {
-          stepNumber: 3,
-          stage: 'Advance-Fee / Prepaid Trap',
-          attackerGoal: 'Demand "activation", "tax", or "task upgrade" fees via UPI, crypto, or gift cards.',
-          ifVictimComplies: 'Sunk-cost fallacy keeps the victim paying escalating "unlock" charges.',
-        },
-        {
-          stepNumber: 4,
-          stage: 'Ghosting & Cutoff',
-          attackerGoal: 'Block the victim once deposits dry up or threaten fake penalties if they stop.',
-          ifVictimComplies: 'Total loss of deposited funds with zero recoverable goods or wages.',
-        },
-      ];
-    case 'Extortion / Digital Arrest':
-    case 'Social Engineering / Impersonation':
-    case 'Malware / Remote Access Trap':
-      return [
-        {
-          stepNumber: 1,
-          stage: 'Authority & Shock',
-          attackerGoal: 'Claim to be a CEO, executive, IT auditor, or law-enforcement official with an emergency.',
-          ifVictimComplies: 'Adrenaline and deference override normal verification procedures.',
-        },
-        {
-          stepNumber: 2,
-          stage: 'Isolation & Secrecy',
-          attackerGoal: 'Forbid contacting finance, family, or official helplines ("confidential" / "stay on call").',
-          ifVictimComplies: 'Removes external reality checks that would immediately expose the scam.',
-        },
-        {
-          stepNumber: 3,
-          stage: 'Bypass Control / Remote Access',
-          attackerGoal: 'Extract gift card PINs, urgent wires, or AnyDesk/TeamViewer screen access.',
-          ifVictimComplies: 'Attacker gains untraceable funds or full live control of the device.',
-        },
-        {
-          stepNumber: 4,
-          stage: 'Escalation',
-          attackerGoal: 'Keep demanding additional "clearance" payments or drain linked banking apps.',
-          ifVictimComplies: 'Severe financial loss and potential compromise of personal identity data.',
-        },
-      ];
-    default:
-      return [
-        {
-          stepNumber: 1,
-          stage: 'Initial Contact',
-          attackerGoal: 'Deliver an informational notification without demanding immediate credentials or money.',
-          ifVictimComplies: 'No high-risk trigger observed; verify independently via official apps or bookmarks.',
-        },
-      ];
+  if (redFlags.length === 0) {
+    return [
+      {
+        stepNumber: 1,
+        stage: 'Observed Notification',
+        attackerGoal: `Message delivered on ${effectiveChannel} channel without coercive demands, deceptive links, or credential traps.`,
+        ifVictimComplies: 'No hostile exploit path identified; verifying inside your official bookmark or app remains safe practice.',
+      },
+    ];
   }
+
+  const steps: KillChainStep[] = [
+    {
+      stepNumber: 1,
+      stage: impersonated ? `Impersonating ${impersonated.impersonatedBrand}` : 'Initial Bait & Credibility Hook',
+      attackerGoal: impersonated
+        ? `Mimics ${impersonated.impersonatedBrand} via ${impersonated.technique.replace(/_/g, ' ')} on "${impersonated.detectedToken}" to borrow institutional trust.`
+        : `Uses ${effectiveChannel} channel (${category}) to establish authority or unexpected urgency.`,
+      ifVictimComplies: 'Target treats the sender as legitimate and lowers defensive verification.',
+    },
+    {
+      stepNumber: 2,
+      stage: topTactic ? `Psychological Lever: ${topTactic.name}` : 'Pressure & Compliance Conditioning',
+      attackerGoal: topTactic
+        ? `Exploits ${topTactic.cialdiniPrinciple} via phrases like "${topTactic.matchedPhrases.slice(0, 2).join('", "')}".`
+        : `Applies behavioral pressure (${redFlags[0]?.title}) to discourage independent verification.`,
+      ifVictimComplies: 'Target rushes into the requested action without checking with family, finance, or official helplines.',
+    },
+  ];
+
+  if (riskyUrl) {
+    steps.push({
+      stepNumber: 3,
+      stage: `Redirect to ${riskyUrl.hostname}`,
+      attackerGoal: riskyUrl.pageHtml?.hasPasswordInput
+        ? `Serves a live credential-harvesting form on unofficial host "${riskyUrl.hostname}"${riskyUrl.pageHtml.title ? ` ("${riskyUrl.pageHtml.title}")` : ''}.`
+        : `Routes target to "${riskyUrl.rawUrl}" (${riskyUrl.flags[0] ?? 'unverified external infrastructure'}).`,
+      ifVictimComplies: hasOtpOrCred
+        ? 'Entered login credentials, card CVVs, or OTPs are captured directly by the attacker.'
+        : 'Browser session or device is exposed to phishing forms or malicious downloads.',
+    });
+  } else if (hasRemoteTool) {
+    steps.push({
+      stepNumber: 3,
+      stage: 'Remote Device Takeover',
+      attackerGoal: 'Convinces the victim to install AnyDesk/TeamViewer and share the session code.',
+      ifVictimComplies: 'Attacker watches banking OTPs and initiates silent UPI/netbanking transfers.',
+    });
+  } else {
+    steps.push({
+      stepNumber: 3,
+      stage: hasPaymentTrap ? 'Upfront Payment / UPI Extraction' : 'Credential / Token Extraction',
+      attackerGoal: hasPaymentTrap
+        ? 'Collects irreversible "activation", gift card PINs, or UPI transfers under a pretext.'
+        : 'Coerces victim into sharing sensitive codes, OTPs, or personal banking info directly.',
+      ifVictimComplies: 'Attacker receives funds or one-time authentication codes directly.',
+    });
+  }
+
+  steps.push({
+    stepNumber: 4,
+    stage: 'Account Takeover or Irreversible Loss',
+    attackerGoal: hasPaymentTrap
+      ? 'Blocks contact after collecting upfront fees or escalates into larger "unlock" deposits.'
+      : 'Replays stolen credentials/OTPs immediately to drain funds or lock out the real owner.',
+    ifVictimComplies: 'Direct financial loss unless frozen immediately via bank fraud desk and cybercrime helpline.',
+  });
+
+  return steps;
 }
 
-function buildActionGuidance(
-  tier: RiskTier,
-  category: ScamCategory,
-  urls: UrlForensicReport[],
-  effectiveChannel: EffectiveChannel
-): ActionGuidance {
+function buildDynamicActionGuidance(params: {
+  tier: RiskTier;
+  category: ScamCategory;
+  urls: UrlForensicReport[];
+  redFlags: RedFlag[];
+  effectiveChannel: EffectiveChannel;
+  emailMismatches: string[];
+}): ActionGuidance {
+  const { tier, category, urls, redFlags, effectiveChannel, emailMismatches } = params;
+
   if (tier === 'safe') {
+    const officialUrl = urls.find((u) => isOfficialBrandDomain(u.hostname));
     return {
-      verdictHeadline: 'No active scam indicators detected — standard verification habits still apply.',
-      recommendedAction:
-        'Content appears low-risk, though you should always navigate to sensitive accounts via saved bookmarks or official apps.',
+      verdictHeadline: 'Verified low risk — no active phishing, spoofing, or financial traps detected.',
+      recommendedAction: officialUrl
+        ? `Link points directly to official domain "${officialUrl.hostname}". Standard good practice still favors using saved bookmarks or the official app.`
+        : 'No deceptive indicators matched. Continue normal verification if any unexpected follow-up requests OTPs or transfers.',
       immediateChecklist: [
-        'If this asks you to sign in, open a new tab and use your saved bookmark rather than any link.',
-        'Verify the sender domain matches the exact official domain of the organization.',
-        'Watch for follow-up requests asking for OTPs, PINs, or urgent transfers.',
+        'For banking or account access, prefer opening your saved bookmark or official mobile app directly.',
+        'Confirm any payment request out-of-band before sending funds.',
       ],
       ifAlreadyInteracted: [
-        'No emergency action needed unless you noticed unusual account activity separately.',
+        'No emergency remediation required based on the signals inspected here.',
       ],
       verificationSteps: [
-        'Compare the sender address and domain against the organization’s official website.',
-        'Check notifications directly inside the official mobile app.',
+        officialUrl
+          ? `Observed domain "${officialUrl.hostname}" matches the official registry.`
+          : 'Confirm sender identity via your known contact list.',
       ],
       safeReplyTemplates: [
         {
-          label: 'Polite Independent Verification',
-          audience: 'Unknown or unverified business contact',
+          label: 'Standard Verification Confirmation',
+          audience: 'External business or account contact',
           message:
-            'Thanks for reaching out. As a security practice, I verify all account and payment requests directly through official company channels before taking action.',
+            'Thank you. I verify account and financial updates directly inside the official portal rather than through message links.',
         },
       ],
       officialReportingChannels: [
         {
           region: 'India',
           name: 'National Cyber Crime Helpline',
-          action: 'Call 1930 or report online if any suspicious follow-up occurs',
+          action: 'Dial 1930 or report online if suspicious activity occurs later',
           url: 'https://cybercrime.gov.in',
         },
         {
@@ -474,72 +452,95 @@ function buildActionGuidance(
     };
   }
 
-  const brandNames = Array.from(
-    new Set(urls.map((u) => u.brandMatch?.impersonatedBrand).filter(Boolean))
-  ) as string[];
-  const brandText = brandNames.length > 0 ? brandNames.join(' / ') : 'the claimed organization';
+  const brandMatches = urls.map((u) => u.brandMatch).filter(Boolean);
+  const brandNames = Array.from(new Set(brandMatches.map((b) => b!.impersonatedBrand)));
+  const brandLabel = brandNames.length > 0 ? brandNames.join(' / ') : 'the claimed organization';
+  const officialDomains = Array.from(new Set(brandMatches.flatMap((b) => b!.officialDomains)));
+  const riskyHosts = urls.filter((u) => u.riskScore >= 25).map((u) => u.hostname);
 
-  const immediateChecklist = [
-    'Do NOT click any links, download attachments, or scan QR codes in this message.',
-    'Do NOT share OTPs, ATM/UPI PINs, CVVs, passwords, or wallet seed phrases.',
-    'Do NOT install remote-access apps (AnyDesk, TeamViewer, QuickSupport) for anyone calling or messaging.',
-    `Verify independently: open the official ${brandText} app or type their official domain manually.`,
-  ];
-
-  if (effectiveChannel === 'email') {
-    immediateChecklist.push('Mark the email as "Report Phishing" in your mail client and do not hit Reply.');
-  } else if (effectiveChannel === 'offer') {
-    immediateChecklist.push('Never pay a "refundable" activation, tax, or processing fee to claim a job or prize.');
+  const immediateChecklist: string[] = [];
+  if (riskyHosts.length > 0) {
+    immediateChecklist.push(
+      `Do NOT open or enter data on flagged host(s): ${riskyHosts.join(', ')}.`
+    );
   }
+  if (redFlags.some((f) => f.id.includes('credential-otp'))) {
+    immediateChecklist.push(
+      'Never share the requested OTP, PIN, CVV, password, or wallet recovery phrase.'
+    );
+  }
+  if (redFlags.some((f) => f.id.includes('remote-access'))) {
+    immediateChecklist.push(
+      'Refuse to install AnyDesk, TeamViewer, QuickSupport, or any screen-sharing tool.'
+    );
+  }
+  if (redFlags.some((f) => f.id.includes('advance-fee') || f.id.includes('task-offer'))) {
+    immediateChecklist.push(
+      'Do NOT pay any "refundable" activation, tax, customs, or registration fee via UPI, gift card, or crypto.'
+    );
+  }
+  if (emailMismatches.length > 0) {
+    immediateChecklist.push(
+      `Email header anomaly detected (${emailMismatches[0]}) — mark as Phishing and do NOT reply.`
+    );
+  }
+  if (immediateChecklist.length === 0) {
+    immediateChecklist.push(
+      `Stop engaging on this ${effectiveChannel} thread and block the sender.`
+    );
+  }
+  immediateChecklist.push(
+    officialDomains.length > 0
+      ? `Verify directly via official ${brandLabel} domain(s) (${officialDomains.join(', ')}) or their official mobile app.`
+      : `Verify independently by calling ${brandLabel} on an official published number (never a number inside the message).`
+  );
 
   const ifAlreadyInteracted = [
-    'If you entered a password on a link: change that password immediately AND update any other account reusing it, then enable hardware/app 2FA.',
-    'If you shared an OTP, card CVV, or authorized a UPI/bank transfer: call your bank’s official fraud helpline AND dial 1930 (India) / your local cyber fraud desk immediately to freeze the funds.',
-    'If you installed a remote-access tool (AnyDesk/TeamViewer): disconnect Wi-Fi/mobile data immediately, uninstall the app, and run a malware scan.',
-    'Preserve screenshots, URLs, transaction IDs (UTR), and headers for law enforcement reporting.',
+    'Entered a password or PIN on a link: change that password immediately across all accounts that reused it and enable app/hardware 2FA.',
+    'Shared OTP, card CVV, or sent money via UPI/wire: call your bank’s official fraud line AND dial 1930 (India) or your local cybercrime desk immediately with UTR/transaction ID.',
+    'Installed remote-access software: disconnect internet immediately, uninstall the remote tool, and inspect recent bank/UPI alerts.',
+    'Keep screenshots, raw URLs, UPI IDs, and email headers as evidence for reporting.',
   ];
 
   const verificationSteps = [
-    brandNames.length > 0
-      ? `Check the official domain(s) for ${brandText}: ${urls.find((u) => u.brandMatch)?.brandMatch?.officialDomains.join(', ') ?? 'official app only'}.`
-      : 'Type the organization’s real domain manually in a fresh browser tab instead of trusting links.',
-    'For executive/colleague requests ("CEO", "HR", "friend"): verify via an out-of-band voice call to their known saved number.',
-    'Check your real account status inside the official mobile app — critical alerts always appear there too.',
+    officialDomains.length > 0
+      ? `Only trust exact official domains for ${brandLabel}: ${officialDomains.join(', ')}.`
+      : 'Type official company URLs manually in a fresh tab rather than clicking message links.',
+    'For urgent boss/HR/police/family claims: place an independent voice call to their known saved phone number.',
   ];
 
   const safeReplyTemplates = [
     {
-      label: 'Hard Refusal / Anti-Scam Boundary',
-      audience: 'Phishing / Task Scam / Advance-Fee Sender',
-      message:
-        'I do not verify accounts, share OTPs/credentials, or pay upfront fees through external links or messaging apps. I will contact the official organization directly.',
+      label: 'Direct Anti-Scam Refusal',
+      audience: `${category} sender`,
+      message: `I do not share OTPs/credentials, pay upfront fees, or open unverified links (${riskyHosts[0] ?? 'external links'}). I will verify directly through official ${brandLabel} channels.`,
     },
     {
-      label: 'Out-of-Band Executive / Authority Check',
-      audience: 'Suspected BEC / Authority Impersonation',
+      label: 'Independent Out-of-Band Verification',
+      audience: 'Executive / Authority / Support Claim',
       message:
-        'Per security policy, urgent payment or confidential gift-card requests require live voice verification on a known internal number and finance dual-approval. Please call my desk line to confirm.',
+        'Security policy requires independent voice verification on an official published or saved phone number before any payment, remote session, or account action.',
     },
   ];
 
   if (category === 'Extortion / Digital Arrest') {
     safeReplyTemplates.unshift({
-      label: 'End Extortion Call / Disconnect Safely',
+      label: 'Terminate Extortion Call Script',
       audience: 'Fake Police / Customs / TRAI Caller',
       message:
-        'Law enforcement does not conduct "digital arrests" or demand transfers over video call. I am disconnecting now and verifying directly with my local police station and cyber helpline 1930.',
+        'Indian law enforcement never conducts "digital arrests" or demands verification transfers over video call. I am disconnecting and reporting this to helpline 1930.',
     });
   }
 
   return {
     verdictHeadline:
       tier === 'critical'
-        ? `High-confidence ${category.toLowerCase()} attempt — stop all engagement immediately.`
-        : `Multiple high-risk ${category.toLowerCase()} indicators detected — do not comply without independent verification.`,
+        ? `High-confidence ${category} detected (${redFlags.length} forensic trigger${redFlags.length === 1 ? '' : 's'}).`
+        : `Elevated ${category} risk (${redFlags.length} signal${redFlags.length === 1 ? '' : 's'}) — verify independently first.`,
     recommendedAction:
-      tier === 'critical'
-        ? 'Block the sender, avoid every link/QR/app request, and report the incident if you already interacted.'
-        : 'Pause and verify independently via an official app or saved phone number before clicking or transferring anything.',
+      riskyHosts.length > 0
+        ? `Do not visit ${riskyHosts[0]} or comply with any request. Verify strictly via official ${brandLabel} channels.`
+        : `Do not transfer funds, install remote tools, or share credentials without independent out-of-band confirmation.`,
     immediateChecklist,
     ifAlreadyInteracted,
     verificationSteps,
@@ -547,7 +548,7 @@ function buildActionGuidance(
     officialReportingChannels: [
       {
         region: 'India',
-        name: 'National Cyber Crime Reporting Portal & Helpline 1930',
+        name: 'National Cyber Crime Portal & Helpline 1930',
         action: 'Call 1930 immediately for financial fraud or file online',
         url: 'https://cybercrime.gov.in',
       },
@@ -573,21 +574,40 @@ function buildActionGuidance(
   };
 }
 
+function mapMlClassToCategory(mlClass: string): ScamCategory | null {
+  switch (mlClass) {
+    case 'phishing':
+      return 'Credential Phishing';
+    case 'fake_offer':
+      return 'Fake Offer / Advance-Fee Scam';
+    case 'social_engineering':
+      return 'Social Engineering / Impersonation';
+    case 'fraudulent_url':
+      return 'Fraudulent Website / Lookalike';
+    default:
+      return null;
+  }
+}
+
 export function runBuiltInScamAnalysis(params: {
   content: string;
   channel?: ChannelType;
   emailHeaders?: string;
   senderInfo?: string;
+  transformerResult?: TransformerNeuralOutput;
 }): ScamAnalysisResult {
   const startMs = Date.now();
   const rawContent = params.content ?? '';
   const requestedChannel = params.channel ?? 'auto';
 
-  // Extract inline email headers if user pasted a raw email directly into content
   const { extractedHeaders } = extractInlineHeadersFromText(rawContent);
   const combinedHeaders = [params.emailHeaders?.trim(), extractedHeaders].filter(Boolean).join('\n');
 
-  // 1. URL Extraction & Static Inspection
+  // 1. Real Trained TF-IDF Logistic Regression Classifier
+  const mlInput = [combinedHeaders, params.senderInfo, rawContent].filter(Boolean).join('\n');
+  const mlClassification = runTrainedScamClassifier(mlInput);
+
+  // 2. URL Extraction & Structural Forensics
   const urlMatches = extractUrlsWithOffsets(rawContent);
   const seenUrlMap = new Map<string, UrlForensicReport>();
   const urlReports: UrlForensicReport[] = [];
@@ -653,7 +673,7 @@ export function runBuiltInScamAnalysis(params: {
     }
   }
 
-  // 2. Email Header Forensics
+  // 3. Email Header Forensics
   const emailForensics = analyzeEmailHeaders(combinedHeaders, params.senderInfo);
   emailForensics.findings.forEach((f, idx) => {
     if (f.severity === 'low') {
@@ -671,7 +691,7 @@ export function runBuiltInScamAnalysis(params: {
     }
   });
 
-  // 3. Weighted NLP & Psychological Signal Rules
+  // 4. Explainable Behavioral Signal Extraction & Highlight Offsets
   const dimensionAccumulator: DimensionScores = {
     urgencyAndCoercion: 0,
     deceptionAndImpersonation: 0,
@@ -782,26 +802,73 @@ export function runBuiltInScamAnalysis(params: {
     bumpCategoryVote('Suspicious Email / Spoofing', emailForensics.headerRiskScore);
   }
 
-  // Mitigating calibration: anti-phishing education + verified official URL + zero suspicious indicators
+  // Anti-phishing baseline calibration when verified official domain + explicit anti-OTP advice
   const hasAntiPhishingNotice = ANTI_PHISHING_SAFE_PATTERNS.some((p) => p.test(rawContent));
   if (hasAntiPhishingNotice && maxUrlRisk < 20 && emailForensics.headerRiskScore < 20) {
     mitigatingSignals.push({
       title: 'Explicit Anti-OTP / Official Login Guidance',
       detail: 'Message explicitly warns against sharing PINs/OTPs and points only to official login channels.',
     });
-    // Reduce accidental false positives on legitimate security advisories that mention "OTP" or "PIN"
     dimensionAccumulator.financialAndCredentialTrap = Math.max(
       0,
       dimensionAccumulator.financialAndCredentialTrap - 35
     );
   }
 
-  // Also check if an alert mentions a brand by name in text + suspicious non-official URL
+  // Incorporate real ML Classifier signal & attributions
+  const mlCat = mapMlClassToCategory(mlClassification.predictedClass);
+  if (mlCat && mlClassification.scamProbability >= 55) {
+    bumpCategoryVote(mlCat, Math.round(mlClassification.scamProbability * 0.35));
+    if (mlClassification.topScamFeatures.length > 0) {
+      redFlags.push({
+        id: 'ml-classifier-signal',
+        title: `TF-IDF ML Classifier: ${mlClassification.predictedClass.replace(/_/g, ' ').toUpperCase()} (${mlClassification.scamProbability}% scam probability)`,
+        category: 'Trained Machine Learning Model',
+        severity: mlClassification.scamProbability >= 80 ? 'high' : 'medium',
+        evidence: mlClassification.topScamFeatures
+          .map((f) => `${f.feature} (+${f.contribution})`)
+          .join(', '),
+        explanation: `Statistical TF-IDF Logistic Regression model (${mlClassification.datasetSize} labeled examples, held-out F1 ${(mlClassification.heldOutBinaryF1 * 100).toFixed(1)}%) identified high-weight scam tokens.`,
+        dimension: 'socialEngineeringPressure',
+      });
+    }
+  } else if (mlClassification.scamProbability < 30 && maxUrlRisk < 20 && emailForensics.headerRiskScore < 20) {
+    mitigatingSignals.push({
+      title: `ML Classifier Predicts Legitimate (${(100 - mlClassification.scamProbability).toFixed(1)}% safe confidence)`,
+      detail:
+        mlClassification.topSafeFeatures.length > 0
+          ? `Key benign tokens: ${mlClassification.topSafeFeatures.map((f) => f.feature).join(', ')}.`
+          : 'No learned high-weight scam n-grams dominated the TF-IDF feature vector.',
+    });
+  }
+
+  // Incorporate Browser Transformer Neural Model if executed
+  const transformer = params.transformerResult;
+  if (transformer?.executed && typeof transformer.scamProbability === 'number') {
+    if (transformer.scamProbability >= 65) {
+      redFlags.push({
+        id: 'neural-transformer-signal',
+        title: `Neural Transformer (${transformer.modelId}): ${transformer.scamProbability}% scam intent`,
+        category: 'Deep Neural NLP (Zero-Shot NLI)',
+        severity: transformer.scamProbability >= 85 ? 'high' : 'medium',
+        evidence: `${transformer.topLabel ?? 'scam'} (${transformer.latencyMs ?? 0}ms in-browser)`,
+        explanation:
+          'MobileBERT Multi-Genre Natural Language Inference Transformer classified the semantic intent as hostile/fraudulent.',
+        dimension: 'socialEngineeringPressure',
+      });
+    } else if (transformer.scamProbability < 35 && maxUrlRisk < 20) {
+      mitigatingSignals.push({
+        title: `Neural Transformer Benign Intent (${(100 - transformer.scamProbability).toFixed(1)}% safe)`,
+        detail: `${transformer.modelId} classified the semantic intent as "${transformer.topLabel}".`,
+      });
+    }
+  }
+
   if (urlReports.some((u) => u.riskScore >= 45)) {
     bumpCategoryVote('Credential Phishing', 35);
   }
 
-  // Compute Composite Risk Score
+  // Compute Composite Risk Score blending Forensics/Rules + ML Classifier + Optional Transformer
   const activeDims = Object.values(dimensionAccumulator).filter((v) => v > 0);
   const maxDim = activeDims.length > 0 ? Math.max(...activeDims) : 0;
   const weightedSum =
@@ -811,10 +878,27 @@ export function runBuiltInScamAnalysis(params: {
     dimensionAccumulator.urgencyAndCoercion * 0.14 +
     dimensionAccumulator.socialEngineeringPressure * 0.1;
 
-  // Compound risk: multi-vector scams (e.g., Urgency + Lookalike URL + OTP) amplify danger
   const multiVectorBoost = activeDims.filter((v) => v >= 25).length >= 2 ? 14 : 0;
-  const rawComposite = Math.max(weightedSum + multiVectorBoost, maxDim * 0.86);
-  const riskScore = Math.max(0, Math.min(99, Math.round(rawComposite)));
+  const forensicRuleScore = Math.max(weightedSum + multiVectorBoost, maxDim * 0.86);
+
+  // Blend ML model signal (when text has enough words/features, ML gives genuine generalization beyond static rules)
+  const mlBlend =
+    forensicRuleScore >= 35
+      ? Math.max(forensicRuleScore, forensicRuleScore * 0.78 + mlClassification.scamProbability * 0.22)
+      : mlClassification.scamProbability >= 78 && mitigatingSignals.length === 0
+        ? mlClassification.scamProbability * 0.55 + forensicRuleScore * 0.45
+        : forensicRuleScore * 0.8 + mlClassification.scamProbability * 0.2;
+
+  const finalRawScore =
+    transformer?.executed && typeof transformer.scamProbability === 'number'
+      ? mlBlend * 0.82 + transformer.scamProbability * 0.18
+      : mlBlend;
+
+  const riskScore =
+    hasAntiPhishingNotice && maxUrlRisk < 20 && emailForensics.headerRiskScore < 20 && redFlags.length === 0
+      ? Math.min(18, Math.round(finalRawScore))
+      : Math.max(0, Math.min(99, Math.round(finalRawScore)));
+
   const riskTier = scoreToTier(riskScore);
 
   const effectiveChannel = detectEffectiveChannel(
@@ -848,7 +932,6 @@ export function runBuiltInScamAnalysis(params: {
     .map(([cat]) => cat)
     .filter((cat) => cat !== primaryCategory);
 
-  // Sort redFlags by severity
   const sevWeight: Record<Severity, number> = { critical: 4, high: 3, medium: 2, low: 1 };
   redFlags.sort((a, b) => sevWeight[b.severity] - sevWeight[a.severity]);
 
@@ -857,32 +940,31 @@ export function runBuiltInScamAnalysis(params: {
     (a, b) => sevWeight[b.severity] - sevWeight[a.severity]
   );
 
-  // Executive Summary & Why-Risky bullets
   const topReasons = redFlags.slice(0, 4).map((rf) => `${rf.title}: ${rf.explanation}`);
   const executiveSummary =
     riskTier === 'safe'
-      ? 'This content shows no high-risk phishing, impersonation, or financial-trap signals. Always access sensitive accounts directly through official apps or saved bookmarks.'
-      : `Classified as ${riskTier.toUpperCase()} RISK (${riskScore}/100) — ${primaryCategory}. Detected ${redFlags.length} concrete risk signal${redFlags.length === 1 ? '' : 's'}${
+      ? `Assessed as LOW RISK (${riskScore}/100). TF-IDF ML classifier rated scam probability at ${mlClassification.scamProbability}%, with zero deceptive URLs or credential traps observed.`
+      : `Classified as ${riskTier.toUpperCase()} RISK (${riskScore}/100) — ${primaryCategory}. ML classifier scored ${mlClassification.scamProbability}% scam probability alongside ${redFlags.length} concrete forensic trigger${redFlags.length === 1 ? '' : 's'}${
           urlReports.some((u) => u.brandMatch)
             ? ` including active brand impersonation (${urlReports.find((u) => u.brandMatch)?.brandMatch?.impersonatedBrand})`
-            : ''
-        }${
-          emailForensics.mismatches.length > 0 || emailForensics.spfStatus === 'fail'
-            ? ' and email authentication/header anomalies'
             : ''
         }.`;
 
   const confidence =
     riskTier === 'safe'
-      ? Math.max(76, 94 - redFlags.length * 6)
-      : Math.min(98, 68 + redFlags.length * 5 + (maxUrlRisk >= 45 ? 8 : 0));
+      ? Math.max(76, Math.round(100 - riskScore * 0.7))
+      : Math.min(98, Math.round(68 + redFlags.length * 4 + (maxUrlRisk >= 45 ? 8 : 0)));
 
   const elapsed = Math.max(4, Date.now() - startMs);
 
   return {
     id: `scan-${Date.now().toString(36)}`,
-    analysisEngine: 'hybrid-builtin',
-    engineLabel: 'AI Scam Shield Hybrid Semantic & Forensics Engine',
+    analysisEngine: transformer?.executed ? 'ml-transformer-forensics' : 'ml-forensics',
+    engineLabel: transformer?.executed
+      ? 'TF-IDF ML + MobileBERT Transformer + Forensics'
+      : 'TF-IDF Logistic Regression ML + Forensics',
+    mlClassification,
+    transformerClassification: transformer,
     detectedChannel: effectiveChannel,
     effectiveChannel,
     riskScore,
@@ -902,8 +984,21 @@ export function runBuiltInScamAnalysis(params: {
     urls: urlReports,
     emailForensics,
     psychologicalTactics,
-    killChain: buildKillChain(primaryCategory, urlReports, effectiveChannel),
-    guidance: buildActionGuidance(riskTier, primaryCategory, urlReports, effectiveChannel),
+    killChain: buildDynamicKillChain({
+      category: primaryCategory,
+      urls: urlReports,
+      redFlags,
+      tactics: psychologicalTactics,
+      effectiveChannel,
+    }),
+    guidance: buildDynamicActionGuidance({
+      tier: riskTier,
+      category: primaryCategory,
+      urls: urlReports,
+      redFlags,
+      effectiveChannel,
+      emailMismatches: emailForensics.mismatches,
+    }),
     analyzedAt: new Date().toISOString(),
     processingMs: elapsed,
     inputPreview: rawContent.slice(0, 140),
@@ -928,37 +1023,74 @@ export function recalculateWithLiveUrlForensics(
       extraFlags.push({
         id: `live-rdap-${i}`,
         title: `Newly Registered Domain (${u.rdap.domainAgeDays} days old)`,
-        category: 'Live Domain Forensics',
+        category: 'Live RDAP Forensics',
         severity: u.rdap.domainAgeDays <= 30 ? 'critical' : 'high',
-        evidence: `${u.registrableDomain} created ${u.rdap.createdDate ?? 'recently'}`,
+        evidence: `${u.registrableDomain} registered ${u.rdap.createdDate ?? 'recently'}`,
         explanation:
           'Phishing and scam domains are commonly registered days or weeks before an attack wave.',
         dimension: 'technicalAndLinkRisk',
       });
     } else if (u.rdap?.domainAgeDays !== undefined && u.rdap.domainAgeDays > 730 && u.riskScore < 25) {
       extraMitigating.push({
-        title: `Established Domain History (${Math.floor(u.rdap.domainAgeDays / 365)}+ years)`,
-        detail: `${u.registrableDomain} has been registered for ${u.rdap.domainAgeDays} days.`,
+        title: `Established Domain Age (${Math.floor(u.rdap.domainAgeDays / 365)}+ years)`,
+        detail: `${u.registrableDomain} has been registered since ${u.rdap.createdDate ?? 'established history'} (${u.rdap.domainAgeDays} days).`,
+      });
+    }
+
+    if (u.tls?.inspected) {
+      if (u.tls.authorized === false) {
+        extraFlags.push({
+          id: `live-tls-invalid-${i}`,
+          title: 'Invalid / Untrusted SSL Certificate',
+          category: 'Live TLS Inspection',
+          severity: 'high',
+          evidence: `${u.hostname} (${u.tls.authorizationError ?? 'untrusted'})`,
+          explanation: 'TLS certificate failed standard CA trust validation.',
+          dimension: 'technicalAndLinkRisk',
+        });
+      } else if (u.tls.isNewlyIssuedCert && u.tls.certAgeDays !== undefined && !isOfficialBrandDomain(u.hostname)) {
+        extraFlags.push({
+          id: `live-tls-new-${i}`,
+          title: `Newly Issued TLS Certificate (${u.tls.certAgeDays} days old)`,
+          category: 'Live TLS Inspection',
+          severity: 'medium',
+          evidence: `${u.tls.issuer ?? 'CA'} valid from ${u.tls.validFrom}`,
+          explanation: 'Attackers routinely provision fresh short-lived TLS certificates right before launching phishing pages.',
+          dimension: 'technicalAndLinkRisk',
+        });
+      }
+    }
+
+    if (u.pageHtml?.fetched && u.pageHtml.flags.length > 0) {
+      extraFlags.push({
+        id: `live-html-${i}`,
+        title: 'Live Webpage Requests Sensitive Credentials',
+        category: 'Live HTML Inspection',
+        severity: 'critical',
+        evidence: `${u.hostname}${u.pageHtml.title ? ` — "${u.pageHtml.title}"` : ''}`,
+        explanation: u.pageHtml.flags.join(' • '),
+        dimension: 'financialAndCredentialTrap',
       });
     }
 
     if (u.redirectChain && u.redirectChain.length > 1) {
-      const finalHost = u.finalUrl ? (() => {
-        try {
-          return new URL(u.finalUrl).hostname;
-        } catch {
-          return u.finalUrl;
-        }
-      })() : undefined;
+      const finalHost = u.finalUrl
+        ? (() => {
+            try {
+              return new URL(u.finalUrl).hostname;
+            } catch {
+              return u.finalUrl;
+            }
+          })()
+        : undefined;
       if (finalHost && finalHost !== u.hostname) {
         extraFlags.push({
           id: `live-redirect-${i}`,
-          title: `Cross-Domain Redirect (${u.hostname} → ${finalHost})`,
+          title: `Cross-Domain Redirect (${u.hostname} -> ${finalHost})`,
           category: 'Live Redirect Forensics',
           severity: 'high',
           evidence: `${u.rawUrl} redirects to ${u.finalUrl}`,
-          explanation:
-            'The visible link secretly forwards visitors to a different destination domain.',
+          explanation: 'The visible link forwards visitors to a different destination domain.',
           dimension: 'technicalAndLinkRisk',
         });
       }
@@ -1021,9 +1153,20 @@ export function recalculateWithLiveUrlForensics(
     redFlags: mergedFlags,
     mitigatingSignals: [...base.mitigatingSignals, ...extraMitigating],
     whyRiskyBullets: mergedFlags.slice(0, 4).map((rf) => `${rf.title}: ${rf.explanation}`),
-    guidance:
-      nextTier !== base.riskTier
-        ? buildActionGuidance(nextTier, base.primaryCategory, enrichedUrls, base.effectiveChannel)
-        : base.guidance,
+    killChain: buildDynamicKillChain({
+      category: base.primaryCategory,
+      urls: enrichedUrls,
+      redFlags: mergedFlags,
+      tactics: base.psychologicalTactics,
+      effectiveChannel: base.effectiveChannel,
+    }),
+    guidance: buildDynamicActionGuidance({
+      tier: nextTier,
+      category: base.primaryCategory,
+      urls: enrichedUrls,
+      redFlags: mergedFlags,
+      effectiveChannel: base.effectiveChannel,
+      emailMismatches: base.emailForensics.mismatches,
+    }),
   };
 }

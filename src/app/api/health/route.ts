@@ -1,4 +1,5 @@
 import { connection, NextResponse } from 'next/server';
+import artifactJson from '@/lib/scam-model-artifact.json';
 
 export async function GET() {
   await connection();
@@ -7,8 +8,11 @@ export async function GET() {
       status: 'ok',
       service: 'AI Scam Shield',
       engines: {
-        builtInHybridEngine: true,
-        liveDnsRdapForensics: true,
+        mlClassifierModel: artifactJson.modelType,
+        mlDatasetSize: artifactJson.datasetSize,
+        mlHeldOutF1: artifactJson.metrics.heldOutBinaryScamF1,
+        browserNeuralSupported: true,
+        liveDnsTlsRdapHtmlForensics: true,
         serverGeminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
         serverOpenAiConfigured: Boolean(process.env.OPENAI_API_KEY?.trim()),
         serverGroqConfigured: Boolean(process.env.GROQ_API_KEY?.trim()),

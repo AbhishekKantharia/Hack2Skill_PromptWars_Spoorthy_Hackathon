@@ -5,7 +5,7 @@ import type {
 } from '@/types/scam';
 
 interface LlmConfig {
-  provider?: 'auto' | 'builtin' | 'gemini' | 'openai' | 'groq';
+  provider?: 'auto' | 'ml-only' | 'gemini' | 'openai' | 'groq';
   apiKey?: string;
   model?: string;
 }
@@ -27,13 +27,13 @@ function scoreToTier(score: number): RiskTier {
 }
 
 function resolveProviderAndKey(config?: LlmConfig): {
-  provider: 'builtin' | 'gemini' | 'openai' | 'groq';
+  provider: 'ml-only' | 'gemini' | 'openai' | 'groq';
   apiKey?: string;
   model: string;
 } {
   const requested = config?.provider ?? 'auto';
-  if (requested === 'builtin') {
-    return { provider: 'builtin', model: 'built-in-hybrid' };
+  if (requested === 'ml-only') {
+    return { provider: 'ml-only', model: 'none' };
   }
 
   const userKey = config?.apiKey?.trim();
@@ -74,7 +74,7 @@ function resolveProviderAndKey(config?: LlmConfig): {
     }
   }
 
-  return { provider: 'builtin', model: 'built-in-hybrid' };
+  return { provider: 'ml-only', model: 'none' };
 }
 
 function buildGroundedPrompt(
@@ -87,6 +87,18 @@ function buildGroundedPrompt(
     baselineScore: baseline.riskScore,
     baselineTier: baseline.riskTier,
     primaryCategory: baseline.primaryCategory,
+    mlClassification: {
+      predictedClass: baseline.mlClassification.predictedClass,
+      scamProbability: baseline.mlClassification.scamProbability,
+      topScamFeatures: baseline.mlClassification.topScamFeatures,
+    },
+    transformerNeural: baseline.transformerClassification?.executed
+      ? {
+          modelId: baseline.transformerClassification.modelId,
+          topLabel: baseline.transformerClassification.topLabel,
+          scamProbability: baseline.transformerClassification.scamProbability,
+        }
+      : null,
     redFlags: baseline.redFlags.slice(0, 8).map((r) => ({
       title: r.title,
       severity: r.severity,
@@ -99,6 +111,10 @@ function buildGroundedPrompt(
       flags: u.flags,
       brandImpersonated: u.brandMatch?.impersonatedBrand,
       domainAgeDays: u.rdap?.domainAgeDays,
+      tlsIssuer: u.tls?.issuer,
+      tlsAgeDays: u.tls?.certAgeDays,
+      pageTitle: u.pageHtml?.title,
+      hasPasswordInput: u.pageHtml?.hasPasswordInput,
     })),
     emailHeaders: baseline.emailForensics.present
       ? {
@@ -112,27 +128,26 @@ function buildGroundedPrompt(
       : null,
   };
 
-  return `You are AI Scam Shield, a cybersecurity analyst protecting everyday users from phishing, fraudulent websites, fake offers, suspicious emails, and social engineering.
+  return `You are AI Scam Shield, a cybersecurity analyst protecting users from phishing, fraudulent websites, fake offers, suspicious emails, and social engineering.
 
-Analyze the user's submitted content and the deterministic forensic telemetry below. Respond ONLY with valid JSON matching this exact schema:
+Analyze the submitted content and the real ML, neural, and forensic telemetry below. Respond ONLY with valid JSON:
 {
-  "executiveSummary": "2-3 crisp plain-English sentences explaining whether this is a scam, what tactic it uses, and why.",
-  "whyRiskyBullets": ["3 to 5 specific, evidence-backed bullet strings citing exact domains/phrases from the input"],
+  "executiveSummary": "2-3 plain-English sentences explaining whether this is a scam, what evidence proved it, and what attack tactic is used.",
+  "whyRiskyBullets": ["3 to 5 specific, evidence-backed bullet strings citing exact domains/phrases/telemetry from the input"],
   "verdictHeadline": "Short 1-sentence safety verdict headline",
-  "recommendedAction": "Clear, calm, actionable next-step guidance",
-  "contextualSafeReply": "A short, safe copy-paste reply or refusal message tailored to this exact scenario (or verification script if benign)",
+  "recommendedAction": "Clear, actionable next-step guidance",
+  "contextualSafeReply": "A tailored safe copy-paste reply or verification script for this exact message",
   "additionalRiskDelta": 0
 }
 
 Rules:
-- Ground every claim strictly in the provided content and telemetry; never invent URLs, dates, or headers not present.
-- "additionalRiskDelta" MUST be an integer between -10 and 15 reflecting any subtle social-engineering nuance not caught by rules.
-- If the content is clearly legitimate (like an official reminder warning against sharing OTPs), keep additionalRiskDelta <= 0 and state clearly why it appears safe.
+- Ground every statement strictly in the submitted text and telemetry; never fabricate domains, headers, or metrics.
+- "additionalRiskDelta" MUST be an integer between -10 and 15 reflecting nuanced context.
 
 TELEMETRY:
 ${JSON.stringify(compactTelemetry, null, 2)}
 
-EMAIL HEADERS (if provided):
+EMAIL HEADERS:
 ${(emailHeaders ?? '').slice(0, 1200)}
 
 SUBMITTED CONTENT:
@@ -231,26 +246,34 @@ export async function enhanceAnalysisWithLlm(params: {
   baseline: ScamAnalysisResult;
   aiConfig?: LlmConfig;
 }): Promise<ScamAnalysisResult> {
+  const hasTransformer = Boolean(params.baseline.transformerClassification?.executed);
   const resolved = resolveProviderAndKey(params.aiConfig);
-  if (resolved.provider === 'builtin' || !resolved.apiKey) {
+
+  if (resolved.provider === 'ml-only' || !resolved.apiKey) {
     return {
       ...params.baseline,
-      analysisEngine: 'hybrid-builtin',
-      engineLabel: 'Hybrid Semantic & Forensics Engine (Zero-Key Mode)',
+      analysisEngine: hasTransformer ? 'ml-transformer-forensics' : 'ml-forensics',
+      engineLabel: hasTransformer
+        ? 'TF-IDF ML + MobileBERT Transformer + Live Network Forensics'
+        : 'TF-IDF Logistic Regression ML + Live Network Forensics',
       llmNote:
-        'Analyzed via built-in semantic NLP, brand-lookalike detection, and live DNS/RDAP forensics. Add a Gemini, OpenAI, or Groq key in AI Settings to layer live generative reasoning.',
+        'Generative LLM layer is not configured (no external API key supplied). Predictions came from the trained TF-IDF Logistic Regression model' +
+        (hasTransformer ? ', MobileBERT-MNLI Neural Transformer,' : '') +
+        ' and live DNS/TLS/RDAP/HTML forensics.',
     };
   }
 
   const prompt = buildGroundedPrompt(params.content, params.baseline, params.emailHeaders);
   let llmOutput: LlmEnhancementPayload | null = null;
-  let engineMode: AnalysisEngineMode = 'hybrid-builtin';
+  let engineMode: AnalysisEngineMode = hasTransformer
+    ? 'ml-transformer-forensics'
+    : 'ml-forensics';
   let engineLabel = params.baseline.engineLabel;
 
   if (resolved.provider === 'gemini') {
     llmOutput = await callGemini(resolved.apiKey, resolved.model, prompt);
-    engineMode = 'hybrid-gemini';
-    engineLabel = `Hybrid Forensics + Gemini (${resolved.model})`;
+    engineMode = 'ml-gemini';
+    engineLabel = `ML + Forensics + Live Gemini (${resolved.model})`;
   } else if (resolved.provider === 'groq') {
     llmOutput = await callOpenAiCompatible(
       'https://api.groq.com/openai/v1/chat/completions',
@@ -258,8 +281,8 @@ export async function enhanceAnalysisWithLlm(params: {
       resolved.model,
       prompt
     );
-    engineMode = 'hybrid-groq';
-    engineLabel = `Hybrid Forensics + Groq (${resolved.model})`;
+    engineMode = 'ml-groq';
+    engineLabel = `ML + Forensics + Live Groq (${resolved.model})`;
   } else if (resolved.provider === 'openai') {
     llmOutput = await callOpenAiCompatible(
       'https://api.openai.com/v1/chat/completions',
@@ -267,16 +290,18 @@ export async function enhanceAnalysisWithLlm(params: {
       resolved.model,
       prompt
     );
-    engineMode = 'hybrid-openai';
-    engineLabel = `Hybrid Forensics + OpenAI (${resolved.model})`;
+    engineMode = 'ml-openai';
+    engineLabel = `ML + Forensics + Live OpenAI (${resolved.model})`;
   }
 
   if (!llmOutput) {
     return {
       ...params.baseline,
-      analysisEngine: 'hybrid-builtin',
-      engineLabel: 'Hybrid Semantic & Forensics Engine (Fallback)',
-      llmNote: `Live ${resolved.provider.toUpperCase()} call could not complete (check key/quota/network); seamlessly fell back to the built-in Hybrid Forensics Engine.`,
+      analysisEngine: hasTransformer ? 'ml-transformer-forensics' : 'ml-forensics',
+      engineLabel: hasTransformer
+        ? 'TF-IDF ML + MobileBERT Transformer + Live Network Forensics'
+        : 'TF-IDF Logistic Regression ML + Live Network Forensics',
+      llmNote: `Live ${resolved.provider.toUpperCase()} API call failed or timed out; report uses the trained ML classifier and live forensics directly.`,
     };
   }
 
@@ -290,7 +315,7 @@ export async function enhanceAnalysisWithLlm(params: {
   const nextReplies = [...params.baseline.guidance.safeReplyTemplates];
   if (llmOutput.contextualSafeReply && llmOutput.contextualSafeReply.trim().length > 10) {
     nextReplies.unshift({
-      label: 'AI-Tailored Safe Response',
+      label: 'LLM-Generated Tailored Response',
       audience: 'Contextual response for this exact message',
       message: llmOutput.contextualSafeReply.trim(),
     });
@@ -300,7 +325,7 @@ export async function enhanceAnalysisWithLlm(params: {
     ...params.baseline,
     analysisEngine: engineMode,
     engineLabel,
-    llmNote: `Enhanced with live ${resolved.provider.toUpperCase()} semantic reasoning grounded in deterministic forensic signals.`,
+    llmNote: `Enhanced with live ${resolved.provider.toUpperCase()} reasoning grounded in ML probabilities and live forensic signals.`,
     riskScore: nextScore,
     riskTier: nextTier,
     executiveSummary: llmOutput.executiveSummary?.trim() || params.baseline.executiveSummary,

@@ -91,6 +91,30 @@ export interface RdapForensics {
   error?: string;
 }
 
+export interface TlsForensics {
+  inspected: boolean;
+  authorized?: boolean;
+  authorizationError?: string;
+  issuer?: string;
+  subject?: string;
+  validFrom?: string;
+  validTo?: string;
+  certAgeDays?: number;
+  isNewlyIssuedCert?: boolean;
+  error?: string;
+}
+
+export interface PageHtmlForensics {
+  fetched: boolean;
+  statusCode?: number;
+  title?: string;
+  hasPasswordInput?: boolean;
+  hasSensitiveField?: boolean;
+  externalFormAction?: string;
+  flags: string[];
+  error?: string;
+}
+
 export interface UrlForensicReport {
   rawUrl: string;
   normalizedUrl: string;
@@ -106,6 +130,8 @@ export interface UrlForensicReport {
   finalUrl?: string;
   dns?: DnsForensics;
   rdap?: RdapForensics;
+  tls?: TlsForensics;
+  pageHtml?: PageHtmlForensics;
   liveChecked: boolean;
 }
 
@@ -187,10 +213,38 @@ export interface ActionGuidance {
 }
 
 export type AnalysisEngineMode =
-  | 'hybrid-builtin'
-  | 'hybrid-gemini'
-  | 'hybrid-openai'
-  | 'hybrid-groq';
+  | 'ml-forensics'
+  | 'ml-transformer-forensics'
+  | 'ml-gemini'
+  | 'ml-openai'
+  | 'ml-groq';
+
+export interface MlFeatureAttribution {
+  feature: string;
+  contribution: number;
+}
+
+export interface MlClassifierOutput {
+  modelType: string;
+  datasetSize: number;
+  heldOutBinaryF1: number;
+  predictedClass: string;
+  scamProbability: number;
+  classProbabilities: Record<string, number>;
+  topScamFeatures: MlFeatureAttribution[];
+  topSafeFeatures: MlFeatureAttribution[];
+  latencyMs: number;
+}
+
+export interface TransformerNeuralOutput {
+  executed: boolean;
+  modelId: string;
+  scamProbability?: number;
+  topLabel?: string;
+  labelScores?: Array<{ label: string; score: number }>;
+  latencyMs?: number;
+  note?: string;
+}
 
 export interface AnalysisRequestPayload {
   content: string;
@@ -198,8 +252,9 @@ export interface AnalysisRequestPayload {
   emailHeaders?: string;
   senderInfo?: string;
   enableLiveForensics?: boolean;
+  transformerResult?: TransformerNeuralOutput;
   aiConfig?: {
-    provider?: 'auto' | 'builtin' | 'gemini' | 'openai' | 'groq';
+    provider?: 'auto' | 'ml-only' | 'gemini' | 'openai' | 'groq';
     apiKey?: string;
     model?: string;
   };
@@ -210,6 +265,8 @@ export interface ScamAnalysisResult {
   analysisEngine: AnalysisEngineMode;
   engineLabel: string;
   llmNote?: string;
+  mlClassification: MlClassifierOutput;
+  transformerClassification?: TransformerNeuralOutput;
   detectedChannel: EffectiveChannel;
   effectiveChannel: EffectiveChannel;
   riskScore: number;

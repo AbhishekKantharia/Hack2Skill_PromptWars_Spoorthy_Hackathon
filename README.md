@@ -5,33 +5,37 @@
 ## Key Capabilities
 
 1. **Multi-Channel Threat Scanner**
-   - Supports **SMS / Chat Messages**, **Websites / URLs**, **Fake Offers & Task Scams**, **Emails & Raw Headers**, and **Social Engineering / BEC / Extortion Scripts**, with automatic channel detection.
-2. **Hybrid Zero-Key AI + Live Forensics Engine**
-   - **Always-On Semantic & Behavioral NLP Engine**: Evaluates content across 5 orthogonal risk axes (*Credential/Payment Trap*, *Brand & Sender Deception*, *URL & Technical Risk*, *Urgency & Fear Coercion*, *Social Engineering Pressure*).
+   - Supports **SMS / Chat Messages**, **Websites / URLs**, **Fake Offers & Task Scams**, **Emails & Raw Headers**, and **Social Engineering / BEC / Extortion Scripts**, with automatic channel detection and real-time NDJSON pipeline streaming.
+2. **Real Multi-Layer AI & Live Forensics (Zero Mocks)**
+   - **Trained TF-IDF + L2 Logistic Regression ML Classifier (`scripts/train-scam-model.mjs`)**: Trained on labeled multi-channel datasets with held-out validation metrics, producing class probabilities and exact per-token linear feature attributions (`src/lib/ml-classifier.ts`).
+   - **In-Browser Neural Transformer (`@huggingface/transformers`)**: Executes real `Xenova/mobilebert-uncased-mnli` zero-shot classification directly in the browser via ONNX Runtime WebAssembly (`src/lib/browser-transformer.ts`).
    - **Brand & Lookalike Intelligence (`65+` global & Indian brands)**: Detects typosquatting (Damerau-Levenshtein & leetspeak), combosquatting, subdomain tricks, Unicode/Cyrillic homoglyphs, and email display-name spoofing.
-   - **Live URL & Domain Forensics (`/api/forensics`)**: SSRF-guarded inspection of DNS records (`A`, `MX`, `SPF`, `DMARC`), RDAP domain registration age, and multi-hop redirect chains.
+   - **Live URL & Infrastructure Forensics (`/api/forensics`)**: SSRF-guarded inspection of DNS records (`node:dns/promises` + `dns.google` DoH), X.509 SSL/TLS certificates (`node:tls` issuer, trust chain, cert age), RDAP domain registration age, multi-hop redirect chains, and bounded live webpage HTML form inspection.
    - **Email Header Inspector**: Parses `From`, `Reply-To`, `Return-Path`, `SPF`, `DKIM`, and `DMARC` authentication results to surface header mismatches and spoofing.
-   - **Optional Live LLM Enhancement**: Seamlessly upgrades explanations via **Google Gemini**, **OpenAI**, or **Groq** when configured via environment variables or the in-app AI Settings modal, while falling back cleanly to the built-in engine with zero API key required.
+   - **Optional Generative LLM Layer**: Integrates live **Google Gemini**, **OpenAI**, or **Groq** reasoning grounded in ML and forensic telemetry when an API key is configured.
 3. **Explainable Interactive UI (`Detect -> Explain -> Prevent`)**
    - **Interactive Forensic Highlighter**: Clickable inline text highlights linking exact suspicious phrases and URLs to plain-English explanations.
-   - **Psychology & Attack Kill-Chain View**: Maps Cialdini manipulation vectors (Scarcity, Authority, Greed, Isolation, Loss Aversion) and the 4-stage attacker trajectory.
-   - **Actionable Prevention Playbook**: Trackable immediate safety checklist, emergency recovery steps ("If you already clicked/shared OTP/paid"), copyable safe deflection reply templates, official cybercrime reporting portals (`1930` / `cybercrime.gov.in`, FTC, NCSC), and JSON/Print export.
+   - **ML Feature Attribution & Neural Breakdown**: Displays class probability distributions, learned token weights, and transformer NLI label scores.
+   - **Psychology & Attack Kill-Chain View**: Maps Cialdini manipulation vectors and dynamic attack trajectories constructed from observed entities.
+   - **Actionable Prevention Playbook**: Trackable immediate safety checklist, emergency recovery steps, copyable safe deflection reply templates, official cybercrime reporting portals (`1930` / `cybercrime.gov.in`, FTC, NCSC), and JSON/Print export.
 
 ## Tech Stack
 
 - **Framework**: Next.js 16 (App Router, TypeScript)
+- **ML & Neural AI**: Custom TF-IDF Logistic Regression Trainer (`scripts/train-scam-model.mjs`), `@huggingface/transformers` (MobileBERT-MNLI ONNX), optional Gemini / OpenAI / Groq APIs
+- **Live Forensics**: Node `dns/promises`, `dns.google` DoH, `node:tls` X.509 inspection, RDAP API, SSRF-guarded HTTP redirect & HTML form probe
 - **Styling & Icons**: Tailwind CSS v4, Lucide React
-- **Forensics & AI**: Node `dns/promises`, RDAP API, SSRF-guarded HTTP redirect tracer, Hybrid Semantic NLP + optional Gemini / OpenAI / Groq integration
 - **Testing**: Vitest (`src/lib/__tests__/scam-engine.test.ts`)
 
-## Local Development
+## Local Development & Model Training
 
 ```bash
 npm install
+npm run train:ml   # Re-train TF-IDF Logistic Regression artifact and print validation F1
 npm run dev
 ```
 
-Optional environment variables (`.env.local`) for live generative AI reasoning:
+Optional environment variables (`.env.local`) for live generative LLM enhancement:
 
 ```bash
 GEMINI_API_KEY=your_key_here

@@ -1,9 +1,9 @@
 'use client';
 
-import { Cpu, KeyRound, ShieldCheck, X } from 'lucide-react';
+import { Cpu, KeyRound, ShieldCheck, Sparkles, X } from 'lucide-react';
 
 export interface AiClientConfig {
-  provider: 'auto' | 'builtin' | 'gemini' | 'openai' | 'groq';
+  provider: 'auto' | 'ml-only' | 'gemini' | 'openai' | 'groq';
   apiKey: string;
   model: string;
 }
@@ -13,13 +13,20 @@ export function AiSettingsModal({
   onClose,
   config,
   onChange,
+  enableNeuralAi,
+  onToggleNeuralAi,
   serverEngines,
 }: {
   open: boolean;
   onClose: () => void;
   config: AiClientConfig;
   onChange: (next: AiClientConfig) => void;
+  enableNeuralAi: boolean;
+  onToggleNeuralAi: (val: boolean) => void;
   serverEngines: {
+    mlClassifierModel?: string;
+    mlDatasetSize?: number;
+    mlHeldOutF1?: number;
     serverGeminiConfigured: boolean;
     serverOpenAiConfigured: boolean;
     serverGroqConfigured: boolean;
@@ -42,10 +49,10 @@ export function AiSettingsModal({
             </div>
             <div>
               <h2 className="text-base font-semibold text-white">
-                Hybrid AI Engine Configuration
+                Real AI & Forensic Engine Settings
               </h2>
               <p className="text-xs text-slate-400">
-                Works 100% zero-key out of the box, or boost with Gemini / OpenAI / Groq.
+                Trained ML + In-Browser Neural Transformer + Optional Live LLM.
               </p>
             </div>
           </div>
@@ -63,16 +70,39 @@ export function AiSettingsModal({
           <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs text-emerald-200">
             <div className="flex items-center gap-2 font-semibold">
               <ShieldCheck className="h-4 w-4 text-emerald-400" />
-              <span>Always-On Built-In Forensic Engine</span>
+              <span>Always-On Trained ML Classifier</span>
             </div>
             <p className="mt-1 text-emerald-200/80">
-              Semantic NLP rules, homoglyph/typosquatting brand detection, email SPF/DKIM/DMARC parser, and live DNS/RDAP probes always run deterministically—no API key required.
+              {serverEngines.mlClassifierModel ?? 'TF-IDF + L2 Logistic Regression'}
+              {serverEngines.mlDatasetSize
+                ? ` trained on ${serverEngines.mlDatasetSize} labeled samples (held-out F1: ${(
+                    (serverEngines.mlHeldOutF1 ?? 0) * 100
+                  ).toFixed(1)}%).`
+                : ' runs natively on every scan.'}
             </p>
           </div>
 
+          <label className="flex items-start gap-3 rounded-xl border border-slate-800 bg-[#070C17] p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={enableNeuralAi}
+              onChange={(e) => onToggleNeuralAi(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 accent-cyan-400"
+            />
+            <div>
+              <div className="flex items-center gap-1.5 font-semibold text-white">
+                <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
+                <span>In-Browser MobileBERT Neural Transformer (ONNX)</span>
+              </div>
+              <p className="mt-1 text-slate-400">
+                Downloads and runs Xenova/mobilebert-uncased-mnli (~25MB once, cached by browser) directly via WebAssembly for zero-shot semantic scam classification.
+              </p>
+            </div>
+          </label>
+
           {hasAnyServerKey && (
             <div className="rounded-xl border border-cyan-500/25 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">
-              Server environment AI key detected:{' '}
+              Server environment LLM key configured:{' '}
               {[
                 serverEngines.serverGeminiConfigured && 'Gemini',
                 serverEngines.serverOpenAiConfigured && 'OpenAI',
@@ -85,7 +115,7 @@ export function AiSettingsModal({
 
           <div>
             <label className="block text-xs font-medium text-slate-300">
-              Reasoning Mode
+              Optional Generative LLM Reasoning Layer
             </label>
             <select
               value={config.provider}
@@ -98,21 +128,21 @@ export function AiSettingsModal({
               className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#070C17] px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
             >
               <option value="auto">
-                Auto (Use Server/Custom Key if provided, else Built-In Hybrid Engine)
+                Auto (Use Server or Session API Key if present; otherwise ML + Forensics)
               </option>
-              <option value="builtin">Built-In Zero-Key Hybrid Engine Only</option>
-              <option value="gemini">Google Gemini (Live LLM + Forensics)</option>
-              <option value="openai">OpenAI (Live LLM + Forensics)</option>
-              <option value="groq">Groq Llama (Live LLM + Forensics)</option>
+              <option value="ml-only">Disable External LLM (ML + Live Forensics Only)</option>
+              <option value="gemini">Google Gemini (Live LLM)</option>
+              <option value="openai">OpenAI (Live LLM)</option>
+              <option value="groq">Groq Llama (Live LLM)</option>
             </select>
           </div>
 
-          {config.provider !== 'builtin' && (
+          {config.provider !== 'ml-only' && (
             <>
               <div>
                 <label className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
                   <KeyRound className="h-3.5 w-3.5 text-cyan-400" />
-                  <span>Optional API Key (kept only in this browser session)</span>
+                  <span>Optional API Key (kept only in memory for this session)</span>
                 </label>
                 <input
                   type="password"

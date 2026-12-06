@@ -4,8 +4,10 @@ import { useState } from 'react';
 import {
   AlertOctagon,
   ArrowRight,
+  FileCode2,
   Globe,
   Loader2,
+  Lock,
   MailWarning,
   Search,
   Server,
@@ -137,8 +139,61 @@ function UrlCard({ report }: { report: UrlForensicReport }) {
               </div>
             ) : (
               <p className="text-slate-500">
-                RDAP metadata unavailable ({report.rdap?.error ?? 'registry limit'})
+                RDAP unavailable ({report.rdap?.error ?? 'registry rate limit'})
               </p>
+            )}
+          </div>
+
+          <div className="rounded-lg bg-slate-900/70 p-2.5 text-[11px]">
+            <div className="mb-1 flex items-center gap-1.5 font-semibold text-slate-300">
+              <Lock className="h-3.5 w-3.5 text-cyan-400" />
+              <span>X.509 SSL/TLS Certificate</span>
+            </div>
+            {report.tls?.inspected ? (
+              <div className="space-y-1 font-mono text-slate-400">
+                <div className={report.tls.authorized ? 'text-emerald-300' : 'text-rose-300 font-semibold'}>
+                  Trust: {report.tls.authorized ? 'Valid CA Chain' : `Invalid (${report.tls.authorizationError ?? 'untrusted'})`}
+                </div>
+                <div className="truncate">Issuer: {report.tls.issuer}</div>
+                <div>
+                  Valid: {report.tls.validFrom} → {report.tls.validTo}
+                  {report.tls.certAgeDays !== undefined ? ` (${report.tls.certAgeDays}d old)` : ''}
+                </div>
+              </div>
+            ) : (
+              <p className="text-slate-500">{report.tls?.error ?? 'TLS not inspected'}</p>
+            )}
+          </div>
+
+          <div className="rounded-lg bg-slate-900/70 p-2.5 text-[11px]">
+            <div className="mb-1 flex items-center gap-1.5 font-semibold text-slate-300">
+              <FileCode2 className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Live Webpage HTML Probe</span>
+            </div>
+            {report.pageHtml?.fetched ? (
+              <div className="space-y-1 font-mono text-slate-400">
+                <div>HTTP Status: {report.pageHtml.statusCode}</div>
+                {report.pageHtml.title && (
+                  <div className="truncate text-slate-200">Title: {report.pageHtml.title}</div>
+                )}
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {report.pageHtml.hasPasswordInput && (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-200">
+                      Password Input
+                    </span>
+                  )}
+                  {report.pageHtml.hasSensitiveField && (
+                    <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-rose-200">
+                      OTP/CVV/Seed Input
+                    </span>
+                  )}
+                  {!report.pageHtml.hasPasswordInput && !report.pageHtml.hasSensitiveField && (
+                    <span className="text-slate-500">No credential inputs detected</span>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p className="text-slate-500">{report.pageHtml?.error ?? 'HTML unavailable'}</p>
             )}
           </div>
         </div>
@@ -205,7 +260,6 @@ export function ForensicsPanel({
 
   return (
     <div className="space-y-5">
-      {/* Email Header Forensics */}
       <div className="space-y-2.5">
         <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
           <MailWarning className="h-4 w-4 text-cyan-400" />
@@ -284,7 +338,6 @@ export function ForensicsPanel({
         )}
       </div>
 
-      {/* Extracted URLs */}
       <div className="space-y-2.5">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
@@ -306,7 +359,6 @@ export function ForensicsPanel({
         )}
       </div>
 
-      {/* Standalone Quick URL Probe */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 space-y-3">
         <div className="text-xs font-semibold text-slate-200">
           Standalone Live URL / Domain Probe
@@ -316,7 +368,7 @@ export function ForensicsPanel({
             type="text"
             value={probeInput}
             onChange={(e) => setProbeInput(e.target.value)}
-            placeholder="https://suspicious-domain.top/login"
+            placeholder="https://example.com"
             className="flex-1 rounded-lg border border-slate-700 bg-[#070C17] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
           />
           <button

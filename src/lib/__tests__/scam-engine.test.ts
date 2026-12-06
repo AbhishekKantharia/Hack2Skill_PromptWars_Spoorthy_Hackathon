@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { detectBrandImpersonation, detectDisplayNameBrandSpoof } from '@/lib/brands';
 import { analyzeEmailHeaders } from '@/lib/email-forensics';
+import { runTrainedScamClassifier } from '@/lib/ml-classifier';
 import { THREAT_PRESETS } from '@/lib/presets';
 import { runBuiltInScamAnalysis } from '@/lib/scam-engine';
 import { analyzeUrlStatic, isPrivateOrReservedIp } from '@/lib/url-analyzer';
@@ -109,6 +110,30 @@ describe('End-to-End Scam Engine Across All 5 Threat Channels + Safe Baseline', 
 
       expect(result.guidance.immediateChecklist.length).toBeGreaterThan(0);
       expect(result.guidance.safeReplyTemplates.length).toBeGreaterThan(0);
+      expect(result.mlClassification.datasetSize).toBeGreaterThan(100);
     }
+  });
+});
+
+describe('Trained TF-IDF Logistic Regression ML Classifier', () => {
+  it('classifies unseen paraphrased phishing, fake offers, and legitimate texts accurately', () => {
+    const unseenPhish = runTrainedScamClassifier(
+      'Notice from bank security: verify your netbanking PIN and KYC immediately at https://kotak-secure-kyc.top/login to prevent account lock'
+    );
+    expect(unseenPhish.scamProbability).toBeGreaterThanOrEqual(65);
+    expect(unseenPhish.predictedClass).not.toBe('legitimate');
+    expect(unseenPhish.topScamFeatures.length).toBeGreaterThan(0);
+
+    const unseenOffer = runTrainedScamClassifier(
+      'Earn Rs 6000 daily from home rating videos! Pay refundable Rs 500 deposit via UPI to unlock bonus on Telegram.'
+    );
+    expect(unseenOffer.scamProbability).toBeGreaterThanOrEqual(65);
+    expect(unseenOffer.predictedClass).toBe('fake_offer');
+
+    const unseenLegit = runTrainedScamClassifier(
+      'Hi team, please review the sprint notes on https://github.com/org/repo/pull/18 before tomorrow morning standup.'
+    );
+    expect(unseenLegit.scamProbability).toBeLessThan(45);
+    expect(unseenLegit.predictedClass).toBe('legitimate');
   });
 });

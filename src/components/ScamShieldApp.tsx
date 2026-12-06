@@ -41,11 +41,16 @@ import {
   ScanHistoryDrawer,
   type ScanHistoryEntry,
 } from '@/components/ScanHistoryDrawer';
+import {
+  NEURAL_MODEL_ID,
+  runBrowserNeuralClassification,
+} from '@/lib/browser-transformer';
 import { THREAT_PRESETS } from '@/lib/presets';
 import type {
   ChannelType,
   ScamAnalysisResult,
   ThreatPreset,
+  TransformerNeuralOutput,
 } from '@/types/scam';
 
 type ReportTab = 'explain' | 'forensics' | 'psychology' | 'prevent';
@@ -125,9 +130,11 @@ export function ScamShieldApp() {
   const [emailHeaders, setEmailHeaders] = useState<string>('');
   const [showEmailDrawer, setShowEmailDrawer] = useState<boolean>(false);
   const [enableLiveForensics, setEnableLiveForensics] = useState<boolean>(true);
+  const [enableNeuralAi, setEnableNeuralAi] = useState<boolean>(false);
 
   const [loading, setLoading] = useState<boolean>(false);
   const [loadingStage, setLoadingStage] = useState<string>('');
+  const [neuralProgress, setNeuralProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ScamAnalysisResult | null>(null);
   const [analyzedContent, setAnalyzedContent] = useState<string>('');
@@ -139,7 +146,14 @@ export function ScamShieldApp() {
     apiKey: '',
     model: '',
   });
-  const [serverEngines, setServerEngines] = useState({
+  const [serverEngines, setServerEngines] = useState<{
+    mlClassifierModel?: string;
+    mlDatasetSize?: number;
+    mlHeldOutF1?: number;
+    serverGeminiConfigured: boolean;
+    serverOpenAiConfigured: boolean;
+    serverGroqConfigured: boolean;
+  }>({
     serverGeminiConfigured: false,
     serverOpenAiConfigured: false,
     serverGroqConfigured: false,
@@ -159,6 +173,9 @@ export function ScamShieldApp() {
         (
           data: {
             engines?: {
+              mlClassifierModel?: string;
+              mlDatasetSize?: number;
+              mlHeldOutF1?: number;
               serverGeminiConfigured?: boolean;
               serverOpenAiConfigured?: boolean;
               serverGroqConfigured?: boolean;
@@ -167,6 +184,9 @@ export function ScamShieldApp() {
         ) => {
           if (data?.engines) {
             setServerEngines({
+              mlClassifierModel: data.engines.mlClassifierModel,
+              mlDatasetSize: data.engines.mlDatasetSize,
+              mlHeldOutF1: data.engines.mlHeldOutF1,
               serverGeminiConfigured: Boolean(data.engines.serverGeminiConfigured),
               serverOpenAiConfigured: Boolean(data.engines.serverOpenAiConfigured),
               serverGroqConfigured: Boolean(data.engines.serverGroqConfigured),
@@ -191,11 +211,13 @@ export function ScamShieldApp() {
     channel: ChannelType;
     emailHeaders: string;
     senderInfo: string;
+    forceNeural?: boolean;
   }) {
     const scanContent = (overrides?.content ?? content).trim();
     const scanHeaders = (overrides?.emailHeaders ?? emailHeaders).trim();
     const scanSender = (overrides?.senderInfo ?? senderInfo).trim();
     const scanChannel = overrides?.channel ?? channel;
+    const runNeural = overrides?.forceNeural ?? enableNeuralAi;
 
     if (!scanContent && !scanHeaders) {
       setError('Paste a suspicious message, URL, offer, email, or social-engineering script first.');
@@ -204,26 +226,41 @@ export function ScamShieldApp() {
 
     setError(null);
     setLoading(true);
-    setLoadingStage('Running semantic NLP & brand lookalike analysis...');
+    setNeuralProgress(null);
 
-    const stageTimer = setTimeout(() => {
-      setLoadingStage(
-        enableLiveForensics
-          ? 'Probing live DNS, RDAP domain age, and redirect chains...'
-          : 'Synthesizing explainable threat report...'
+    let transformerResult: TransformerNeuralOutput | undefined;
+    if (runNeural) {
+      setLoadingStage(`Running browser Transformer (${NEURAL_MODEL_ID}) via ONNX Runtime...`);
+      transformerResult = await runBrowserNeuralClassification(
+        [scanHeaders, scanContent].filter(Boolean).join('\n'),
+        (evt) => {
+          if (typeof evt.progress === 'number') {
+            setNeuralProgress(Math.round(evt.progress));
+            setLoadingStage(
+              `Loading ONNX weights (${evt.file ?? NEURAL_MODEL_ID}): ${Math.round(evt.progress)}%`
+            );
+          }
+        }
       );
-    }, 350);
+      setNeuralProgress(null);
+    }
+
+    setLoadingStage('Connecting to ML & Live Forensics pipeline...');
 
     try {
       const res = await fetch('/api/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/x-ndjson',
+        },
         body: JSON.stringify({
           content: scanContent,
           channel: scanChannel,
           emailHeaders: scanHeaders || undefined,
           senderInfo: scanSender || undefined,
           enableLiveForensics,
+          transformerResult,
           aiConfig: {
             provider: aiConfig.provider,
             apiKey: aiConfig.apiKey || undefined,
@@ -232,31 +269,61 @@ export function ScamShieldApp() {
         }),
       });
 
-      const data = (await res.json()) as {
-        result?: ScamAnalysisResult;
-        error?: string;
-      };
+      if (!res.ok || !res.body) {
+        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+        setError(errBody?.error ?? 'Failed to analyze content.');
+        return;
+      }
 
-      if (!res.ok || !data.result) {
-        setError(data.error ?? 'Failed to analyze content.');
-      } else {
-        setResult(data.result);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finalResult: ScamAnalysisResult | null = null;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const evt = JSON.parse(trimmed) as {
+            type: 'stage' | 'result' | 'error';
+            message?: string;
+            result?: ScamAnalysisResult;
+            error?: string;
+          };
+          if (evt.type === 'stage' && evt.message) {
+            setLoadingStage(evt.message);
+          } else if (evt.type === 'error') {
+            setError(evt.error ?? 'Failed to analyze content.');
+          } else if (evt.type === 'result' && evt.result) {
+            finalResult = evt.result;
+          }
+        }
+      }
+
+      if (finalResult) {
+        setResult(finalResult);
         setAnalyzedContent(scanContent);
         setActiveTab('explain');
         pushToHistory({
-          id: data.result.id,
+          id: finalResult.id,
           content: scanContent,
           emailHeaders: scanHeaders || undefined,
           senderInfo: scanSender || undefined,
-          result: data.result,
+          result: finalResult,
         });
       }
     } catch {
       setError('Unable to reach the analysis server. Please try again.');
     } finally {
-      clearTimeout(stageTimer);
       setLoading(false);
       setLoadingStage('');
+      setNeuralProgress(null);
     }
   }
 
@@ -318,7 +385,6 @@ export function ScamShieldApp() {
 
   return (
     <div className="min-h-screen bg-[#060A13] bg-cyber-grid text-slate-100">
-      {/* Top Bar */}
       <header className="no-print sticky top-0 z-30 border-b border-slate-800/80 bg-[#060A13]/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
           <div className="flex items-center gap-3">
@@ -331,7 +397,7 @@ export function ScamShieldApp() {
                   AI Scam Shield
                 </h1>
                 <span className="hidden rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300 sm:inline-block">
-                  HYBRID FORENSICS AI
+                  ML + NEURAL + LIVE FORENSICS
                 </span>
               </div>
               <p className="text-xs text-slate-400">
@@ -348,7 +414,11 @@ export function ScamShieldApp() {
             >
               <Cpu className="h-3.5 w-3.5 text-cyan-400" />
               <span>
-                {hasCustomOrServerAi ? 'Hybrid AI + LLM Ready' : 'Zero-Key AI Mode'}
+                {hasCustomOrServerAi
+                  ? 'ML + Live LLM Ready'
+                  : enableNeuralAi
+                    ? 'ML + Browser Neural AI'
+                    : 'ML + Live Forensics'}
               </span>
             </button>
 
@@ -370,9 +440,8 @@ export function ScamShieldApp() {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:py-8">
-        {/* Main Two-Column Asymmetric Workbench */}
         <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
-          {/* LEFT COLUMN: Threat Input Console */}
+          {/* LEFT COLUMN */}
           <section className="no-print lg:col-span-5 space-y-4">
             <div className="rounded-2xl border border-slate-800/90 bg-[#0B1220]/95 p-5 shadow-xl space-y-4">
               <div className="flex items-center justify-between">
@@ -384,7 +453,6 @@ export function ScamShieldApp() {
                 </span>
               </div>
 
-              {/* Channel Selector */}
               <div className="flex flex-wrap gap-1.5">
                 {CHANNELS.map((ch) => {
                   const Icon = ch.icon;
@@ -410,7 +478,6 @@ export function ScamShieldApp() {
                 })}
               </div>
 
-              {/* Content Textarea */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label
@@ -457,7 +524,6 @@ export function ScamShieldApp() {
                 />
               </div>
 
-              {/* Optional Sender Context */}
               <div>
                 <label
                   htmlFor="sender-info"
@@ -475,7 +541,6 @@ export function ScamShieldApp() {
                 />
               </div>
 
-              {/* Collapsible Email Headers */}
               <div className="rounded-xl border border-slate-800 bg-[#070C17]">
                 <button
                   type="button"
@@ -503,8 +568,7 @@ export function ScamShieldApp() {
                 )}
               </div>
 
-              {/* Live Forensics Toggle & Submit */}
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="space-y-2 pt-1">
                 <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                   <input
                     type="checkbox"
@@ -512,14 +576,24 @@ export function ScamShieldApp() {
                     onChange={(e) => setEnableLiveForensics(e.target.checked)}
                     className="h-4 w-4 rounded border-slate-600 bg-slate-900 accent-cyan-400"
                   />
-                  <span>Live DNS, RDAP & Redirect Trace</span>
+                  <span>Live DNS, TLS Cert, RDAP & HTML Inspection</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enableNeuralAi}
+                    onChange={(e) => setEnableNeuralAi(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-600 bg-slate-900 accent-cyan-400"
+                  />
+                  <span>In-Browser MobileBERT Neural Transformer (ONNX ~25MB first load)</span>
                 </label>
 
                 <button
                   type="button"
                   onClick={() => void executeScan()}
                   disabled={loading}
-                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-cyan-400 px-5 py-2.5 text-xs font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition-all hover:bg-cyan-300 disabled:opacity-60 sm:flex-none cursor-pointer"
+                  className="mt-2 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-400 px-5 py-2.5 text-xs font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition-all hover:bg-cyan-300 disabled:opacity-60 cursor-pointer"
                 >
                   {loading ? (
                     <>
@@ -536,9 +610,19 @@ export function ScamShieldApp() {
               </div>
 
               {loading && loadingStage && (
-                <div className="flex items-center gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">
-                  <Activity className="h-3.5 w-3.5 animate-pulse text-cyan-300" />
-                  <span>{loadingStage}</span>
+                <div className="space-y-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">
+                  <div className="flex items-center gap-2">
+                    <Activity className="h-3.5 w-3.5 shrink-0 animate-pulse text-cyan-300" />
+                    <span className="truncate">{loadingStage}</span>
+                  </div>
+                  {neuralProgress !== null && (
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full bg-cyan-400 transition-all"
+                        style={{ width: `${neuralProgress}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -550,11 +634,10 @@ export function ScamShieldApp() {
               )}
             </div>
 
-            {/* Instant Threat Presets */}
             <div className="rounded-2xl border border-slate-800/90 bg-[#0B1220]/95 p-5 space-y-3">
               <div className="flex items-center justify-between">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  Try Realistic Threat Scenarios (1-Click Scan)
+                  Sample Threat Inputs (Run Live Scan)
                 </h2>
               </div>
               <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-1">
@@ -592,7 +675,7 @@ export function ScamShieldApp() {
             </div>
           </section>
 
-          {/* RIGHT COLUMN: Explainable Analysis & Action Guidance */}
+          {/* RIGHT COLUMN */}
           <section className="lg:col-span-7">
             {!result ? (
               <div className="rounded-2xl border border-slate-800/90 bg-[#0B1220]/95 p-6 sm:p-8 space-y-6 shadow-xl">
@@ -602,10 +685,10 @@ export function ScamShieldApp() {
                   </div>
                   <div>
                     <h2 className="text-lg font-bold text-white">
-                      Explainable Multi-Vector Scam Inspection
+                      Real Multi-Layer Scam Intelligence
                     </h2>
                     <p className="mt-1 text-sm leading-relaxed text-slate-400">
-                      Paste any suspicious SMS, website link, job/prize offer, email, or social-engineering message on the left—or click any 1-click scenario to watch the engine dissect it.
+                      Every scan executes real machine-learning inference (TF-IDF Logistic Regression + optional in-browser MobileBERT Transformer) alongside live DNS, TLS certificate, RDAP, and HTML inspection.
                     </p>
                   </div>
                 </div>
@@ -613,23 +696,23 @@ export function ScamShieldApp() {
                 <div className="grid gap-3 sm:grid-cols-2">
                   {[
                     {
-                      title: '1. Detect Multi-Channel Scams',
-                      desc: 'Scores credential phishing, lookalike domains, task/advance-fee scams, BEC, and digital-arrest coercion across 5 risk axes.',
-                      icon: Radar,
+                      title: '1. Trained ML & Neural NLP',
+                      desc: 'Real TF-IDF Logistic Regression model with per-token attribution plus optional in-browser MobileBERT-MNLI Transformer inference.',
+                      icon: Cpu,
                     },
                     {
-                      title: '2. Live URL & Email Forensics',
-                      desc: 'Catches homoglyphs (micros0ft, paypa1), abused TLDs, URL shortener redirects, newly registered RDAP domains, and SPF/DMARC spoofs.',
+                      title: '2. Live Network & TLS Forensics',
+                      desc: 'Performs real DNS (A/MX/SPF/DMARC), X.509 SSL cert age/issuer checks, RDAP registration lookups, and HTML form probes.',
                       icon: Globe,
                     },
                     {
                       title: '3. Interactive Red-Flag Highlighter',
-                      desc: 'Highlights the exact deceptive phrases inline and maps psychological pressure levers (Urgency, Authority, Secrecy, Greed).',
+                      desc: 'Highlights exact deceptive phrases inline and maps psychological pressure levers (Urgency, Authority, Secrecy, Greed).',
                       icon: Brain,
                     },
                     {
                       title: '4. Actionable Safety Playbooks',
-                      desc: 'Provides immediate checklists, emergency recovery steps if you already clicked/paid, copyable safe replies, and reporting links.',
+                      desc: 'Provides tailored checklists, emergency recovery steps if you already clicked/paid, copyable safe replies, and reporting portals.',
                       icon: ShieldAlert,
                     },
                   ].map((card, i) => {
@@ -653,7 +736,6 @@ export function ScamShieldApp() {
               </div>
             ) : (
               <div className="space-y-5">
-                {/* Executive Verdict Banner */}
                 <div
                   className={`rounded-2xl border bg-[#0B1220] p-5 shadow-xl ${theme?.border} ${theme?.glow}`}
                 >
@@ -701,7 +783,7 @@ export function ScamShieldApp() {
 
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-slate-400">
                         <span>Channel: {result.effectiveChannel.toUpperCase()}</span>
-                        <span>Confidence: {result.confidence}%</span>
+                        <span>ML Scam Prob: {result.mlClassification.scamProbability}%</span>
                         <span>Signals: {result.redFlags.length}</span>
                         <span>Latency: {result.processingMs}ms</span>
                       </div>
@@ -718,7 +800,6 @@ export function ScamShieldApp() {
                   )}
                 </div>
 
-                {/* Report Tabs */}
                 <div className="no-print flex flex-wrap gap-1.5 rounded-xl border border-slate-800 bg-[#0B1220] p-1.5">
                   {(
                     [
@@ -746,11 +827,9 @@ export function ScamShieldApp() {
                   ))}
                 </div>
 
-                {/* Tab Content */}
                 <div className="rounded-2xl border border-slate-800/90 bg-[#0B1220] p-5 shadow-xl">
                   {activeTab === 'explain' && (
                     <div className="space-y-6">
-                      {/* Quick Action Callout */}
                       <div className="flex flex-col justify-between gap-3 rounded-xl border border-cyan-500/25 bg-cyan-500/10 p-4 sm:flex-row sm:items-center">
                         <div className="space-y-0.5">
                           <div className="text-xs font-bold uppercase tracking-wider text-cyan-300">
@@ -769,13 +848,139 @@ export function ScamShieldApp() {
                         </button>
                       </div>
 
-                      {/* Annotated Highlights */}
                       <AnnotatedContent
                         content={analyzedContent || content}
                         highlights={result.highlights}
                       />
 
-                      {/* 5-Axis Risk Dimensions */}
+                      {/* Real ML + Neural Model Attribution Panel */}
+                      <div className="rounded-xl border border-slate-800 bg-[#070C17] p-4 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-cyan-300">
+                            <Cpu className="h-4 w-4" />
+                            <span>Trained Machine Learning Classifier Telemetry</span>
+                          </div>
+                          <span className="font-mono text-[11px] text-slate-400">
+                            {result.mlClassification.latencyMs}ms • F1{' '}
+                            {(result.mlClassification.heldOutBinaryF1 * 100).toFixed(1)}%
+                          </span>
+                        </div>
+
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <div className="space-y-1.5 rounded-lg bg-slate-900/70 p-3 text-xs">
+                            <div className="text-[11px] font-semibold text-slate-300">
+                              Class Probability Distribution
+                            </div>
+                            {Object.entries(result.mlClassification.classProbabilities).map(
+                              ([cls, prob]) => (
+                                <div key={cls} className="space-y-0.5">
+                                  <div className="flex justify-between font-mono text-[11px]">
+                                    <span className="text-slate-300">
+                                      {cls.replace(/_/g, ' ')}
+                                    </span>
+                                    <span className="text-slate-200">{prob}%</span>
+                                  </div>
+                                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                                    <div
+                                      className={`h-full rounded-full ${
+                                        cls === 'legitimate' ? 'bg-emerald-500' : 'bg-cyan-400'
+                                      }`}
+                                      style={{ width: `${Math.max(prob, 2)}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              )
+                            )}
+                          </div>
+
+                          <div className="space-y-2 rounded-lg bg-slate-900/70 p-3 text-xs">
+                            <div className="text-[11px] font-semibold text-slate-300">
+                              Top Learned Feature Attributions
+                            </div>
+                            {result.mlClassification.topScamFeatures.length > 0 ? (
+                              <div className="flex flex-wrap gap-1.5">
+                                {result.mlClassification.topScamFeatures.map((f, i) => (
+                                  <span
+                                    key={i}
+                                    className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 font-mono text-[10px] text-rose-200"
+                                  >
+                                    {f.feature} (+{f.contribution})
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <p className="text-[11px] text-slate-500">
+                                No strong scam-weighted tokens activated.
+                              </p>
+                            )}
+                            {result.mlClassification.topSafeFeatures.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 pt-1">
+                                {result.mlClassification.topSafeFeatures.map((f, i) => (
+                                  <span
+                                    key={i}
+                                    className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-200"
+                                  >
+                                    {f.feature} (-{f.contribution})
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Browser Transformer Neural Result or 1-Click Runner */}
+                        <div className="border-t border-slate-800/80 pt-3">
+                          {result.transformerClassification?.executed ? (
+                            <div className="space-y-2 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold text-cyan-300">
+                                  In-Browser Neural Transformer ({result.transformerClassification.modelId})
+                                </span>
+                                <span className="font-mono text-[11px] text-slate-400">
+                                  {result.transformerClassification.latencyMs}ms • Scam intent{' '}
+                                  {result.transformerClassification.scamProbability}%
+                                </span>
+                              </div>
+                              <div className="grid gap-2 sm:grid-cols-2">
+                                {result.transformerClassification.labelScores?.map((ls, i) => (
+                                  <div
+                                    key={i}
+                                    className="flex items-center justify-between rounded bg-slate-900 px-2.5 py-1.5 font-mono text-[11px]"
+                                  >
+                                    <span className="truncate pr-2 text-slate-300">{ls.label}</span>
+                                    <span className="font-semibold text-cyan-300">{ls.score}%</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <span className="text-slate-400">
+                                {result.transformerClassification?.note ??
+                                  'Browser MobileBERT Neural Transformer is off for fast scanning.'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEnableNeuralAi(true);
+                                  void executeScan({
+                                    content: analyzedContent || content,
+                                    channel,
+                                    emailHeaders,
+                                    senderInfo,
+                                    forceNeural: true,
+                                  });
+                                }}
+                                disabled={loading}
+                                className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
+                              >
+                                Run Neural Transformer Check
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
                       <div className="rounded-xl border border-slate-800 bg-[#070C17] p-4 space-y-3">
                         <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
                           5-Axis Threat Assessment
@@ -783,7 +988,6 @@ export function ScamShieldApp() {
                         <DimensionBreakdown dimensions={result.dimensions} />
                       </div>
 
-                      {/* Detailed Red Flags & Mitigating Signals */}
                       <div className="space-y-3">
                         <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
                           Detailed Forensic Findings ({result.redFlags.length})
@@ -889,6 +1093,8 @@ export function ScamShieldApp() {
         onClose={() => setAiModalOpen(false)}
         config={aiConfig}
         onChange={setAiConfig}
+        enableNeuralAi={enableNeuralAi}
+        onToggleNeuralAi={setEnableNeuralAi}
         serverEngines={serverEngines}
       />
 
