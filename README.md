@@ -19,6 +19,9 @@
    - **ML Feature Attribution & Neural Breakdown**: Displays class probability distributions, learned token weights, and transformer NLI label scores.
    - **Psychology & Attack Kill-Chain View**: Maps Cialdini manipulation vectors and dynamic attack trajectories constructed from observed entities.
    - **Actionable Prevention Playbook**: Trackable immediate safety checklist, emergency recovery steps, copyable safe deflection reply templates, official cybercrime reporting portals (`1930` / `cybercrime.gov.in`, FTC, NCSC), and JSON/Print export.
+4. **Local Machine Persistence & Retraining Feedback**
+   - **Browser IndexedDB + File System Folder Sync (`src/lib/client-local-db.ts`)**: Stores full forensic scan archives locally inside IndexedDB (`ai-scam-shield-local-db`) with JSON/JSONL export/import and optional 1-click sync to a real local folder on your disk via the File System Access API.
+   - **Local Disk Data Store (`src/lib/local-store.ts`, `/api/local-store`)**: When running locally (`npm run dev` / `npm start`), automatically persists `scans.json`, `url-forensics.json`, and `feedback.jsonl` inside `./data/` (gitignored). Confirmed labels saved to `data/feedback.jsonl` are automatically incorporated when running `npm run train:ml`.
 
 ## Tech Stack
 

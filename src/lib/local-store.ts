@@ -55,7 +55,7 @@ export function resolveDataDirectory(): {
 } {
   if (process.env.AI_SCAM_SHIELD_DATA_DIR?.trim()) {
     return {
-      dir: path.resolve(process.env.AI_SCAM_SHIELD_DATA_DIR.trim()),
+      dir: path.resolve(/*turbopackIgnore: true*/ process.env.AI_SCAM_SHIELD_DATA_DIR.trim()),
       storageMode: 'local-disk',
       persistentAcrossRestarts: true,
     };
@@ -67,14 +67,14 @@ export function resolveDataDirectory(): {
 
   if (isServerlessReadOnly) {
     return {
-      dir: path.join(os.tmpdir(), 'ai-scam-shield-data'),
+      dir: path.join(/*turbopackIgnore: true*/ os.tmpdir(), 'ai-scam-shield-data'),
       storageMode: 'serverless-tmp',
       persistentAcrossRestarts: false,
     };
   }
 
   return {
-    dir: path.resolve(process.cwd(), 'data'),
+    dir: path.join(/*turbopackIgnore: true*/ process.cwd(), 'data'),
     storageMode: 'local-disk',
     persistentAcrossRestarts: true,
   };
@@ -238,11 +238,10 @@ export function saveFeedbackLocally(
 export function clearLocalStore(): Promise<void> {
   return enqueueWrite(async () => {
     const loc = resolveDataDirectory();
-    const targets = ['scans.json', 'url-forensics.json', 'feedback.jsonl'];
-    await Promise.all(
-      targets.map((name) =>
-        fs.rm(path.join(loc.dir, name), { force: true }).catch(() => undefined)
-      )
-    );
+    await Promise.all([
+      fs.rm(path.join(/*turbopackIgnore: true*/ loc.dir, 'scans.json'), { force: true }).catch(() => undefined),
+      fs.rm(path.join(/*turbopackIgnore: true*/ loc.dir, 'url-forensics.json'), { force: true }).catch(() => undefined),
+      fs.rm(path.join(/*turbopackIgnore: true*/ loc.dir, 'feedback.jsonl'), { force: true }).catch(() => undefined),
+    ]);
   });
 }

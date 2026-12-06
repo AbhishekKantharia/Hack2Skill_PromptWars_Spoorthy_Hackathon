@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -12,7 +12,7 @@ import {
   Eraser,
   Gift,
   Globe,
-  History,
+  HardDrive,
   Loader2,
   Mail,
   MessageSquareWarning,
@@ -39,8 +39,15 @@ import {
 } from '@/components/RiskGauge';
 import {
   ScanHistoryDrawer,
+  type LocalStoreServerInfo,
   type ScanHistoryEntry,
 } from '@/components/ScanHistoryDrawer';
+import {
+  clearIndexedDbScans,
+  getAllScansFromIndexedDb,
+  putScanInIndexedDb,
+  updateScanLabelInIndexedDb,
+} from '@/lib/client-local-db';
 import {
   NEURAL_MODEL_ID,
   runBrowserNeuralClassification,
@@ -67,61 +74,6 @@ const CHANNELS: Array<{
   { id: 'offer', label: 'Fake Offer / Job', icon: Gift },
   { id: 'social', label: 'Social Engineering', icon: UserCheck },
 ];
-
-const HISTORY_STORAGE_KEY = 'ai-scam-shield-history-v1';
-const HISTORY_EVENT = 'ai-scam-shield-history-change';
-const EMPTY_HISTORY: ScanHistoryEntry[] = [];
-
-let cachedHistoryRaw: string | null = null;
-let cachedHistoryParsed: ScanHistoryEntry[] = EMPTY_HISTORY;
-
-function getHistorySnapshot(): ScanHistoryEntry[] {
-  if (typeof window === 'undefined') return EMPTY_HISTORY;
-  try {
-    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
-    if (!raw) {
-      cachedHistoryRaw = null;
-      cachedHistoryParsed = EMPTY_HISTORY;
-      return EMPTY_HISTORY;
-    }
-    if (raw === cachedHistoryRaw) {
-      return cachedHistoryParsed;
-    }
-    const parsed = JSON.parse(raw) as ScanHistoryEntry[];
-    cachedHistoryRaw = raw;
-    cachedHistoryParsed = Array.isArray(parsed) ? parsed : EMPTY_HISTORY;
-    return cachedHistoryParsed;
-  } catch {
-    return EMPTY_HISTORY;
-  }
-}
-
-function getHistoryServerSnapshot(): ScanHistoryEntry[] {
-  return EMPTY_HISTORY;
-}
-
-function subscribeHistory(onStoreChange: () => void): () => void {
-  if (typeof window === 'undefined') return () => {};
-  const handler = () => onStoreChange();
-  window.addEventListener('storage', handler);
-  window.addEventListener(HISTORY_EVENT, handler);
-  return () => {
-    window.removeEventListener('storage', handler);
-    window.removeEventListener(HISTORY_EVENT, handler);
-  };
-}
-
-function writeHistoryStorage(next: ScanHistoryEntry[]) {
-  try {
-    const raw = JSON.stringify(next);
-    window.localStorage.setItem(HISTORY_STORAGE_KEY, raw);
-    cachedHistoryRaw = raw;
-    cachedHistoryParsed = next;
-    window.dispatchEvent(new Event(HISTORY_EVENT));
-  } catch {
-    // Ignore storage quota issues
-  }
-}
 
 export function ScamShieldApp() {
   const [channel, setChannel] = useState<ChannelType>('auto');
@@ -162,13 +114,50 @@ export function ScamShieldApp() {
   });
 
   const [historyOpen, setHistoryOpen] = useState<boolean>(false);
-  const history = useSyncExternalStore(
-    subscribeHistory,
-    getHistorySnapshot,
-    getHistoryServerSnapshot
-  );
+  const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
+  const [serverStoreInfo, setServerStoreInfo] = useState<LocalStoreServerInfo>({});
+  const [feedbackSavedNote, setFeedbackSavedNote] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
+
+    async function hydrateLocalStores() {
+      const idbRows = await getAllScansFromIndexedDb();
+      if (active) setHistory(idbRows);
+
+      try {
+        const storeRes = await fetch('/api/local-store');
+        if (storeRes.ok) {
+          const storeData = (await storeRes.json()) as {
+            metadata?: LocalStoreServerInfo;
+            scans?: ScanHistoryEntry[];
+          };
+          if (active && storeData.metadata) {
+            setServerStoreInfo(storeData.metadata);
+          }
+          // Merge any scans persisted on local disk that aren't in IndexedDB yet
+          if (active && Array.isArray(storeData.scans) && storeData.scans.length > 0) {
+            const knownIds = new Set(idbRows.map((r) => r.id));
+            let changed = false;
+            for (const s of storeData.scans) {
+              if (!knownIds.has(s.id)) {
+                await putScanInIndexedDb(s);
+                changed = true;
+              }
+            }
+            if (changed) {
+              const merged = await getAllScansFromIndexedDb();
+              if (active) setHistory(merged);
+            }
+          }
+        }
+      } catch {
+        // Ignore store fetch errors
+      }
+    }
+
+    void hydrateLocalStores();
+
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : null))
       .then(
@@ -185,7 +174,7 @@ export function ScamShieldApp() {
             };
           } | null
         ) => {
-          if (data?.engines) {
+          if (active && data?.engines) {
             setServerEngines({
               mlClassifierModel: data.engines.mlClassifierModel,
               mlDatasetSize: data.engines.mlDatasetSize,
@@ -199,15 +188,53 @@ export function ScamShieldApp() {
         }
       )
       .catch(() => {});
+
+    return () => {
+      active = false;
+    };
   }, []);
 
-  function pushToHistory(entry: ScanHistoryEntry) {
-    const current = getHistorySnapshot();
-    const next = [
-      entry,
-      ...current.filter((item) => item.content !== entry.content),
-    ].slice(0, 12);
-    writeHistoryStorage(next);
+  async function pushToHistory(entry: ScanHistoryEntry) {
+    await putScanInIndexedDb(entry);
+    const updated = await getAllScansFromIndexedDb();
+    setHistory(updated);
+    setServerStoreInfo((prev) => ({
+      ...prev,
+      scanCount: Math.max(prev.scanCount ?? 0, updated.length),
+    }));
+  }
+
+  async function handleSaveLocalLabel(
+    label: 'legitimate' | 'phishing' | 'fake_offer' | 'social_engineering' | 'fraudulent_url'
+  ) {
+    if (!result) return;
+    const text = analyzedContent || content;
+    await updateScanLabelInIndexedDb(result.id, label);
+    const refreshed = await getAllScansFromIndexedDb();
+    setHistory(refreshed);
+
+    try {
+      const res = await fetch('/api/local-store', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'save_feedback',
+          id: result.id,
+          label,
+          text,
+          predictedClass: result.mlClassification.predictedClass,
+          riskScore: result.riskScore,
+        }),
+      });
+      const data = (await res.json()) as { metadata?: LocalStoreServerInfo };
+      if (data.metadata) setServerStoreInfo(data.metadata);
+    } catch {
+      // IndexedDB already saved locally
+    }
+
+    setFeedbackSavedNote(
+      `Saved label "${label.replace(/_/g, ' ')}" locally for offline backup & ML retraining.`
+    );
   }
 
   async function executeScan(overrides?: {
@@ -229,6 +256,7 @@ export function ScamShieldApp() {
     }
 
     setError(null);
+    setFeedbackSavedNote(null);
     setLoading(true);
     setNeuralProgress(null);
 
@@ -314,12 +342,13 @@ export function ScamShieldApp() {
         setResult(finalResult);
         setAnalyzedContent(scanContent);
         setActiveTab('explain');
-        pushToHistory({
+        await pushToHistory({
           id: finalResult.id,
           content: scanContent,
           emailHeaders: scanHeaders || undefined,
           senderInfo: scanSender || undefined,
           result: finalResult,
+          savedAt: new Date().toISOString(),
         });
       }
     } catch {
@@ -439,8 +468,8 @@ export function ScamShieldApp() {
               onClick={() => setHistoryOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-cyan-500/40 cursor-pointer"
             >
-              <History className="h-3.5 w-3.5 text-slate-400" />
-              <span>History</span>
+              <HardDrive className="h-3.5 w-3.5 text-slate-400" />
+              <span>Local Data</span>
               {history.length > 0 && (
                 <span className="rounded-full bg-cyan-500/20 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-cyan-300">
                   {history.length}
@@ -810,6 +839,41 @@ export function ScamShieldApp() {
                       </span>
                     </div>
                   )}
+
+                  {/* Save Human Feedback to Local Machine Store */}
+                  <div className="no-print mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-3 text-[11px]">
+                    <span className="text-slate-400">
+                      {feedbackSavedNote ?? 'Saved locally to machine store — verify label:'}
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleSaveLocalLabel(
+                            result.riskTier === 'safe'
+                              ? 'phishing'
+                              : ((result.mlClassification.predictedClass === 'legitimate'
+                                  ? 'phishing'
+                                  : result.mlClassification.predictedClass) as
+                                  | 'phishing'
+                                  | 'fake_offer'
+                                  | 'social_engineering'
+                                  | 'fraudulent_url')
+                          )
+                        }
+                        className="rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                      >
+                        Confirm Scam
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveLocalLabel('legitimate')}
+                        className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                      >
+                        Mark Legitimate
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="no-print flex flex-wrap gap-1.5 rounded-xl border border-slate-800 bg-[#0B1220] p-1.5">
@@ -1114,6 +1178,7 @@ export function ScamShieldApp() {
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
         entries={history}
+        serverStoreInfo={serverStoreInfo}
         onSelect={(entry) => {
           setContent(entry.content);
           setEmailHeaders(entry.emailHeaders ?? '');
@@ -1121,17 +1186,36 @@ export function ScamShieldApp() {
           setShowEmailDrawer(Boolean(entry.emailHeaders));
           setResult(entry.result);
           setAnalyzedContent(entry.content);
+          setFeedbackSavedNote(null);
           setActiveTab('explain');
         }}
-        onClear={() => {
-          try {
-            window.localStorage.removeItem(HISTORY_STORAGE_KEY);
-            cachedHistoryRaw = null;
-            cachedHistoryParsed = EMPTY_HISTORY;
-            window.dispatchEvent(new Event(HISTORY_EVENT));
-          } catch {
-            // Ignore
+        onImportEntries={async (imported) => {
+          for (const entry of imported) {
+            if (entry?.id && entry?.result && entry?.content) {
+              await putScanInIndexedDb({
+                ...entry,
+                savedAt: entry.savedAt ?? new Date().toISOString(),
+              });
+            }
           }
+          const refreshed = await getAllScansFromIndexedDb();
+          setHistory(refreshed);
+        }}
+        onClear={() => {
+          void (async () => {
+            await clearIndexedDbScans();
+            setHistory([]);
+            try {
+              await fetch('/api/local-store', { method: 'DELETE' });
+              setServerStoreInfo((prev) => ({
+                ...prev,
+                scanCount: 0,
+                feedbackCount: 0,
+              }));
+            } catch {
+              // Ignore
+            }
+          })();
         }}
       />
     </div>

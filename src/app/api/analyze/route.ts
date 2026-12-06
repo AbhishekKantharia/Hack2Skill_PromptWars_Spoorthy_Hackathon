@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { enrichUrlsBatch } from '@/lib/live-forensics';
 import { enhanceAnalysisWithLlm, resolveProviderAndKey } from '@/lib/llm-enhancer';
+import { saveScanLocally } from '@/lib/local-store';
 import {
   recalculateWithLiveUrlForensics,
   runBuiltInScamAnalysis,
@@ -65,6 +66,14 @@ async function executeAnalysisPipeline(
   });
 
   result.processingMs = Math.max(4, Date.now() - startedAt);
+
+  await saveScanLocally({
+    content: safeContent,
+    emailHeaders: emailHeaders || undefined,
+    senderInfo: senderInfo || undefined,
+    result,
+  }).catch(() => {});
+
   return result;
 }
 

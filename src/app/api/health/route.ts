@@ -1,8 +1,10 @@
 import { connection, NextResponse } from 'next/server';
+import { resolveDataDirectory } from '@/lib/local-store';
 import artifactJson from '@/lib/scam-model-artifact.json';
 
 export async function GET() {
   await connection();
+  const storeLoc = resolveDataDirectory();
   return NextResponse.json(
     {
       status: 'ok',
@@ -13,6 +15,9 @@ export async function GET() {
         mlHeldOutF1: artifactJson.metrics.heldOutBinaryScamF1,
         browserNeuralSupported: true,
         liveDnsTlsRdapHtmlForensics: true,
+        localStoreMode: storeLoc.storageMode,
+        localDataDir: storeLoc.dir,
+        localPersistentDisk: storeLoc.persistentAcrossRestarts,
         serverAdaptionConfigured: Boolean(process.env.ADAPTION_API_KEY?.trim()),
         serverGeminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
         serverOpenAiConfigured: Boolean(process.env.OPENAI_API_KEY?.trim()),

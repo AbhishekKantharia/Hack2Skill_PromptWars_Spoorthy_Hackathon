@@ -1,8 +1,17 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { extractAdaptionOutputText } from '@/lib/adaption-client';
 import { detectBrandImpersonation, detectDisplayNameBrandSpoof } from '@/lib/brands';
 import { analyzeEmailHeaders } from '@/lib/email-forensics';
 import { resolveProviderAndKey, safeParseJsonObject } from '@/lib/llm-enhancer';
+import {
+  clearLocalStore,
+  getLocalStoreSnapshot,
+  saveFeedbackLocally,
+  saveScanLocally,
+} from '@/lib/local-store';
 import { runTrainedScamClassifier } from '@/lib/ml-classifier';
 import { THREAT_PRESETS } from '@/lib/presets';
 import { runBuiltInScamAnalysis } from '@/lib/scam-engine';
@@ -169,5 +178,47 @@ describe('Adaption Labs Responses Integration Helpers', () => {
     const parsed = safeParseJsonObject(text ?? '');
     expect(parsed?.executiveSummary).toBe('Phishing detected');
     expect(parsed?.additionalRiskDelta).toBe(5);
+  });
+});
+
+describe('Local Machine Filesystem Store', () => {
+  it('persists scans and JSONL feedback directly on local disk and clears cleanly', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'scam-shield-test-'));
+    const prevDir = process.env.AI_SCAM_SHIELD_DATA_DIR;
+    process.env.AI_SCAM_SHIELD_DATA_DIR = tempDir;
+
+    try {
+      const analysis = runBuiltInScamAnalysis({
+        content: 'Verify KYC at https://hdfc-kyc-verify-portal.top/login within 2 hours.',
+      });
+      await saveScanLocally({
+        content: 'Verify KYC at https://hdfc-kyc-verify-portal.top/login within 2 hours.',
+        result: analysis,
+      });
+      await saveFeedbackLocally({
+        id: analysis.id,
+        label: 'phishing',
+        text: 'Verify KYC at https://hdfc-kyc-verify-portal.top/login within 2 hours.',
+        predictedClass: analysis.mlClassification.predictedClass,
+        riskScore: analysis.riskScore,
+      });
+
+      const snap = await getLocalStoreSnapshot();
+      expect(snap.metadata.storageMode).toBe('local-disk');
+      expect(snap.metadata.scanCount).toBe(1);
+      expect(snap.metadata.feedbackCount).toBe(1);
+      expect(snap.scans[0].userLabel).toBe('phishing');
+
+      await clearLocalStore();
+      const afterClear = await getLocalStoreSnapshot();
+      expect(afterClear.metadata.scanCount).toBe(0);
+    } finally {
+      if (prevDir === undefined) {
+        delete process.env.AI_SCAM_SHIELD_DATA_DIR;
+      } else {
+        process.env.AI_SCAM_SHIELD_DATA_DIR = prevDir;
+      }
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
   });
 });
