@@ -215,9 +215,25 @@ export interface ActionGuidance {
 export type AnalysisEngineMode =
   | 'ml-forensics'
   | 'ml-transformer-forensics'
+  | 'ml-adaption'
   | 'ml-gemini'
   | 'ml-openai'
   | 'ml-groq';
+
+export interface AdaptionStackSummary {
+  id: string;
+  name: string;
+  model_id: string;
+  status: string;
+  model?: string;
+  agentic_memory?: boolean;
+  self_improvement?: boolean;
+}
+
+export interface AdaptionModelSummary {
+  id: string;
+  owned_by?: string;
+}
 
 export interface MlFeatureAttribution {
   feature: string;
@@ -254,7 +270,7 @@ export interface AnalysisRequestPayload {
   enableLiveForensics?: boolean;
   transformerResult?: TransformerNeuralOutput;
   aiConfig?: {
-    provider?: 'auto' | 'ml-only' | 'gemini' | 'openai' | 'groq';
+    provider?: 'auto' | 'ml-only' | 'adaption' | 'gemini' | 'openai' | 'groq';
     apiKey?: string;
     model?: string;
   };

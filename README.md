@@ -12,7 +12,8 @@
    - **Brand & Lookalike Intelligence (`65+` global & Indian brands)**: Detects typosquatting (Damerau-Levenshtein & leetspeak), combosquatting, subdomain tricks, Unicode/Cyrillic homoglyphs, and email display-name spoofing.
    - **Live URL & Infrastructure Forensics (`/api/forensics`)**: SSRF-guarded inspection of DNS records (`node:dns/promises` + `dns.google` DoH), X.509 SSL/TLS certificates (`node:tls` issuer, trust chain, cert age), RDAP domain registration age, multi-hop redirect chains, and bounded live webpage HTML form inspection.
    - **Email Header Inspector**: Parses `From`, `Reply-To`, `Return-Path`, `SPF`, `DKIM`, and `DMARC` authentication results to surface header mismatches and spoofing.
-   - **Optional Generative LLM Layer**: Integrates live **Google Gemini**, **OpenAI**, or **Groq** reasoning grounded in ML and forensic telemetry when an API key is configured.
+   - **Adaption Labs Integration (`https://adaptionlabs.ai/app/dashboard`)**: First-class integration with `https://api.prod.adaptionlabs.ai/api/v1/responses` (supporting `qwen3.5-397b`, `deepseek-v4-flash`, `glm-5.2`, `gemma-4-31b-it`, and custom Inference Stacks `stack:...`), live stack/model syncing (`GET /api/adaption`), 1-click adaptive stack provisioning (`POST /api/v1/stacks` with `agentic_memory` & `self_improvement`), and synthetic scam dataset generation (`POST /api/v1/datasets/invent`).
+   - **Optional Generative LLM Layer**: Also supports **Google Gemini**, **OpenAI**, or **Groq** reasoning grounded in ML and forensic telemetry when an API key is configured.
 3. **Explainable Interactive UI (`Detect -> Explain -> Prevent`)**
    - **Interactive Forensic Highlighter**: Clickable inline text highlights linking exact suspicious phrases and URLs to plain-English explanations.
    - **ML Feature Attribution & Neural Breakdown**: Displays class probability distributions, learned token weights, and transformer NLI label scores.
@@ -22,7 +23,7 @@
 ## Tech Stack
 
 - **Framework**: Next.js 16 (App Router, TypeScript)
-- **ML & Neural AI**: Custom TF-IDF Logistic Regression Trainer (`scripts/train-scam-model.mjs`), `@huggingface/transformers` (MobileBERT-MNLI ONNX), optional Gemini / OpenAI / Groq APIs
+- **ML & Neural AI**: Custom TF-IDF Logistic Regression Trainer (`scripts/train-scam-model.mjs`), `@huggingface/transformers` (MobileBERT-MNLI ONNX), Adaption Labs Responses API & Inference Stacks (`api.prod.adaptionlabs.ai/api/v1`), optional Gemini / OpenAI / Groq APIs
 - **Live Forensics**: Node `dns/promises`, `dns.google` DoH, `node:tls` X.509 inspection, RDAP API, SSRF-guarded HTTP redirect & HTML form probe
 - **Styling & Icons**: Tailwind CSS v4, Lucide React
 - **Testing**: Vitest (`src/lib/__tests__/scam-engine.test.ts`)
@@ -35,11 +36,11 @@ npm run train:ml   # Re-train TF-IDF Logistic Regression artifact and print vali
 npm run dev
 ```
 
-Optional environment variables (`.env.local`) for live generative LLM enhancement:
+Optional environment variables (`.env.local`) for live Adaption Labs or generative LLM enhancement:
 
 ```bash
-GEMINI_API_KEY=your_key_here
-# or OPENAI_API_KEY / GROQ_API_KEY
+ADAPTION_API_KEY=pt_live_your_key_here
+# or GEMINI_API_KEY / OPENAI_API_KEY / GROQ_API_KEY
 ```
 
 ## Verification

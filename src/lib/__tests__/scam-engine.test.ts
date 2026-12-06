@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { extractAdaptionOutputText } from '@/lib/adaption-client';
 import { detectBrandImpersonation, detectDisplayNameBrandSpoof } from '@/lib/brands';
 import { analyzeEmailHeaders } from '@/lib/email-forensics';
+import { resolveProviderAndKey, safeParseJsonObject } from '@/lib/llm-enhancer';
 import { runTrainedScamClassifier } from '@/lib/ml-classifier';
 import { THREAT_PRESETS } from '@/lib/presets';
 import { runBuiltInScamAnalysis } from '@/lib/scam-engine';
@@ -135,5 +137,37 @@ describe('Trained TF-IDF Logistic Regression ML Classifier', () => {
     );
     expect(unseenLegit.scamProbability).toBeLessThan(45);
     expect(unseenLegit.predictedClass).toBe('legitimate');
+  });
+});
+
+describe('Adaption Labs Responses Integration Helpers', () => {
+  it('auto-selects Adaption Labs when a pt_live_ API key is supplied and parses Responses API output', () => {
+    const resolved = resolveProviderAndKey({
+      provider: 'auto',
+      apiKey: 'pt_live_sample_key_format_check',
+      model: 'stack:ai-scam-shield',
+    });
+    expect(resolved.provider).toBe('adaption');
+    expect(resolved.model).toBe('stack:ai-scam-shield');
+
+    const text = extractAdaptionOutputText({
+      id: 'resp_1',
+      status: 'completed',
+      output: [
+        {
+          type: 'message',
+          content: [
+            {
+              type: 'output_text',
+              text: '{"executiveSummary":"Phishing detected","additionalRiskDelta":5}',
+            },
+          ],
+        },
+      ],
+    });
+    expect(text).toContain('Phishing detected');
+    const parsed = safeParseJsonObject(text ?? '');
+    expect(parsed?.executiveSummary).toBe('Phishing detected');
+    expect(parsed?.additionalRiskDelta).toBe(5);
   });
 });

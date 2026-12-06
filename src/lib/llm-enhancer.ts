@@ -1,3 +1,7 @@
+import {
+  callAdaptionResponses,
+  DEFAULT_ADAPTION_MODEL,
+} from '@/lib/adaption-client';
 import type {
   AnalysisEngineMode,
   RiskTier,
@@ -5,7 +9,7 @@ import type {
 } from '@/types/scam';
 
 interface LlmConfig {
-  provider?: 'auto' | 'ml-only' | 'gemini' | 'openai' | 'groq';
+  provider?: 'auto' | 'ml-only' | 'adaption' | 'gemini' | 'openai' | 'groq';
   apiKey?: string;
   model?: string;
 }
@@ -26,8 +30,8 @@ function scoreToTier(score: number): RiskTier {
   return 'safe';
 }
 
-function resolveProviderAndKey(config?: LlmConfig): {
-  provider: 'ml-only' | 'gemini' | 'openai' | 'groq';
+export function resolveProviderAndKey(config?: LlmConfig): {
+  provider: 'ml-only' | 'adaption' | 'gemini' | 'openai' | 'groq';
   apiKey?: string;
   model: string;
 } {
@@ -37,9 +41,30 @@ function resolveProviderAndKey(config?: LlmConfig): {
   }
 
   const userKey = config?.apiKey?.trim();
+  const envAdaption = process.env.ADAPTION_API_KEY?.trim();
   const envGemini = process.env.GEMINI_API_KEY?.trim();
   const envOpenAI = process.env.OPENAI_API_KEY?.trim();
   const envGroq = process.env.GROQ_API_KEY?.trim();
+
+  // Prioritize Adaption Labs when explicitly requested OR pt_live_ / ADAPTION_API_KEY is available
+  if (
+    requested === 'adaption' ||
+    (requested === 'auto' && (userKey?.startsWith('pt_live_') || envAdaption))
+  ) {
+    const key =
+      requested === 'adaption'
+        ? userKey || envAdaption
+        : userKey?.startsWith('pt_live_')
+          ? userKey
+          : envAdaption;
+    if (key) {
+      return {
+        provider: 'adaption',
+        apiKey: key,
+        model: config?.model?.trim() || DEFAULT_ADAPTION_MODEL,
+      };
+    }
+  }
 
   if (requested === 'gemini' || (requested === 'auto' && (userKey?.startsWith('AIza') || envGemini))) {
     const key = requested === 'gemini' ? userKey || envGemini : userKey?.startsWith('AIza') ? userKey : envGemini;
@@ -128,9 +153,7 @@ function buildGroundedPrompt(
       : null,
   };
 
-  return `You are AI Scam Shield, a cybersecurity analyst protecting users from phishing, fraudulent websites, fake offers, suspicious emails, and social engineering.
-
-Analyze the submitted content and the real ML, neural, and forensic telemetry below. Respond ONLY with valid JSON:
+  return `Analyze the submitted content and the real ML, neural, and forensic telemetry below. Respond ONLY with valid JSON:
 {
   "executiveSummary": "2-3 plain-English sentences explaining whether this is a scam, what evidence proved it, and what attack tactic is used.",
   "whyRiskyBullets": ["3 to 5 specific, evidence-backed bullet strings citing exact domains/phrases/telemetry from the input"],
@@ -154,16 +177,26 @@ SUBMITTED CONTENT:
 ${content.slice(0, 3500)}`;
 }
 
-function safeParseJsonObject(rawText: string): LlmEnhancementPayload | null {
+export function safeParseJsonObject(rawText: string): LlmEnhancementPayload | null {
   try {
-    const cleaned = rawText
-      .trim()
+    const trimmed = rawText.trim();
+    const cleaned = trimmed
       .replace(/^```json\s*/i, '')
       .replace(/^```\s*/i, '')
       .replace(/```$/i, '')
       .trim();
     return JSON.parse(cleaned) as LlmEnhancementPayload;
   } catch {
+    // Attempt extracting embedded JSON object if model wrapped JSON with commentary
+    const firstBrace = rawText.indexOf('{');
+    const lastBrace = rawText.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(rawText.slice(firstBrace, lastBrace + 1)) as LlmEnhancementPayload;
+      } catch {
+        return null;
+      }
+    }
     return null;
   }
 }
@@ -257,7 +290,7 @@ export async function enhanceAnalysisWithLlm(params: {
         ? 'TF-IDF ML + MobileBERT Transformer + Live Network Forensics'
         : 'TF-IDF Logistic Regression ML + Live Network Forensics',
       llmNote:
-        'Generative LLM layer is not configured (no external API key supplied). Predictions came from the trained TF-IDF Logistic Regression model' +
+        'Adaption Labs / LLM generative layer is inactive (no ADAPTION_API_KEY or external key set). Predictions came from the trained TF-IDF Logistic Regression model' +
         (hasTransformer ? ', MobileBERT-MNLI Neural Transformer,' : '') +
         ' and live DNS/TLS/RDAP/HTML forensics.',
     };
@@ -269,11 +302,32 @@ export async function enhanceAnalysisWithLlm(params: {
     ? 'ml-transformer-forensics'
     : 'ml-forensics';
   let engineLabel = params.baseline.engineLabel;
+  let providerDetailNote = '';
+  let failureReason = '';
 
-  if (resolved.provider === 'gemini') {
+  if (resolved.provider === 'adaption') {
+    const adaptionRes = await callAdaptionResponses({
+      apiKey: resolved.apiKey,
+      model: resolved.model,
+      instructions:
+        'You are AI Scam Shield powered by Adaption Labs. Output strict JSON only matching the requested schema.',
+      input: prompt,
+    });
+    if (adaptionRes.text) {
+      llmOutput = safeParseJsonObject(adaptionRes.text);
+      engineMode = 'ml-adaption';
+      engineLabel = `ML + Forensics + Adaption Labs (${adaptionRes.modelUsed ?? resolved.model})`;
+      providerDetailNote = `Enhanced via live Adaption Labs Responses API (${adaptionRes.modelUsed ?? resolved.model}${
+        adaptionRes.responseId ? ` • id ${adaptionRes.responseId}` : ''
+      }) grounded in ML & live forensic telemetry.`;
+    } else {
+      failureReason = adaptionRes.error ?? 'request failed';
+    }
+  } else if (resolved.provider === 'gemini') {
     llmOutput = await callGemini(resolved.apiKey, resolved.model, prompt);
     engineMode = 'ml-gemini';
     engineLabel = `ML + Forensics + Live Gemini (${resolved.model})`;
+    providerDetailNote = `Enhanced with live GEMINI reasoning grounded in ML probabilities and live forensic signals.`;
   } else if (resolved.provider === 'groq') {
     llmOutput = await callOpenAiCompatible(
       'https://api.groq.com/openai/v1/chat/completions',
@@ -283,6 +337,7 @@ export async function enhanceAnalysisWithLlm(params: {
     );
     engineMode = 'ml-groq';
     engineLabel = `ML + Forensics + Live Groq (${resolved.model})`;
+    providerDetailNote = `Enhanced with live GROQ reasoning grounded in ML probabilities and live forensic signals.`;
   } else if (resolved.provider === 'openai') {
     llmOutput = await callOpenAiCompatible(
       'https://api.openai.com/v1/chat/completions',
@@ -292,6 +347,7 @@ export async function enhanceAnalysisWithLlm(params: {
     );
     engineMode = 'ml-openai';
     engineLabel = `ML + Forensics + Live OpenAI (${resolved.model})`;
+    providerDetailNote = `Enhanced with live OPENAI reasoning grounded in ML probabilities and live forensic signals.`;
   }
 
   if (!llmOutput) {
@@ -301,7 +357,9 @@ export async function enhanceAnalysisWithLlm(params: {
       engineLabel: hasTransformer
         ? 'TF-IDF ML + MobileBERT Transformer + Live Network Forensics'
         : 'TF-IDF Logistic Regression ML + Live Network Forensics',
-      llmNote: `Live ${resolved.provider.toUpperCase()} API call failed or timed out; report uses the trained ML classifier and live forensics directly.`,
+      llmNote: `Live ${resolved.provider.toUpperCase()} call did not succeed${
+        failureReason ? ` (${failureReason})` : ''
+      }; report uses the trained ML classifier and live forensics directly.`,
     };
   }
 
@@ -315,7 +373,7 @@ export async function enhanceAnalysisWithLlm(params: {
   const nextReplies = [...params.baseline.guidance.safeReplyTemplates];
   if (llmOutput.contextualSafeReply && llmOutput.contextualSafeReply.trim().length > 10) {
     nextReplies.unshift({
-      label: 'LLM-Generated Tailored Response',
+      label: `${resolved.provider === 'adaption' ? 'Adaption Labs' : 'LLM'}-Tailored Safe Response`,
       audience: 'Contextual response for this exact message',
       message: llmOutput.contextualSafeReply.trim(),
     });
@@ -325,7 +383,7 @@ export async function enhanceAnalysisWithLlm(params: {
     ...params.baseline,
     analysisEngine: engineMode,
     engineLabel,
-    llmNote: `Enhanced with live ${resolved.provider.toUpperCase()} reasoning grounded in ML probabilities and live forensic signals.`,
+    llmNote: providerDetailNote,
     riskScore: nextScore,
     riskTier: nextTier,
     executiveSummary: llmOutput.executiveSummary?.trim() || params.baseline.executiveSummary,

@@ -150,10 +150,12 @@ export function ScamShieldApp() {
     mlClassifierModel?: string;
     mlDatasetSize?: number;
     mlHeldOutF1?: number;
+    serverAdaptionConfigured: boolean;
     serverGeminiConfigured: boolean;
     serverOpenAiConfigured: boolean;
     serverGroqConfigured: boolean;
   }>({
+    serverAdaptionConfigured: false,
     serverGeminiConfigured: false,
     serverOpenAiConfigured: false,
     serverGroqConfigured: false,
@@ -176,6 +178,7 @@ export function ScamShieldApp() {
               mlClassifierModel?: string;
               mlDatasetSize?: number;
               mlHeldOutF1?: number;
+              serverAdaptionConfigured?: boolean;
               serverGeminiConfigured?: boolean;
               serverOpenAiConfigured?: boolean;
               serverGroqConfigured?: boolean;
@@ -187,6 +190,7 @@ export function ScamShieldApp() {
               mlClassifierModel: data.engines.mlClassifierModel,
               mlDatasetSize: data.engines.mlDatasetSize,
               mlHeldOutF1: data.engines.mlHeldOutF1,
+              serverAdaptionConfigured: Boolean(data.engines.serverAdaptionConfigured),
               serverGeminiConfigured: Boolean(data.engines.serverGeminiConfigured),
               serverOpenAiConfigured: Boolean(data.engines.serverOpenAiConfigured),
               serverGroqConfigured: Boolean(data.engines.serverGroqConfigured),
@@ -375,8 +379,14 @@ export function ScamShieldApp() {
     URL.revokeObjectURL(url);
   }
 
+  const hasAdaptionReady =
+    serverEngines.serverAdaptionConfigured ||
+    aiConfig.apiKey.trim().startsWith('pt_live_') ||
+    aiConfig.provider === 'adaption';
+
   const hasCustomOrServerAi =
     Boolean(aiConfig.apiKey) ||
+    serverEngines.serverAdaptionConfigured ||
     serverEngines.serverGeminiConfigured ||
     serverEngines.serverOpenAiConfigured ||
     serverEngines.serverGroqConfigured;
@@ -414,11 +424,13 @@ export function ScamShieldApp() {
             >
               <Cpu className="h-3.5 w-3.5 text-cyan-400" />
               <span>
-                {hasCustomOrServerAi
-                  ? 'ML + Live LLM Ready'
-                  : enableNeuralAi
-                    ? 'ML + Browser Neural AI'
-                    : 'ML + Live Forensics'}
+                {hasAdaptionReady
+                  ? 'Adaption Labs Ready'
+                  : hasCustomOrServerAi
+                    ? 'ML + Live LLM Ready'
+                    : enableNeuralAi
+                      ? 'ML + Browser Neural AI'
+                      : 'Connect Adaption Labs'}
               </span>
             </button>
 

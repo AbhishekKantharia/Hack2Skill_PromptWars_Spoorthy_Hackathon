@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { enrichUrlsBatch } from '@/lib/live-forensics';
-import { enhanceAnalysisWithLlm } from '@/lib/llm-enhancer';
+import { enhanceAnalysisWithLlm, resolveProviderAndKey } from '@/lib/llm-enhancer';
 import {
   recalculateWithLiveUrlForensics,
   runBuiltInScamAnalysis,
@@ -48,17 +48,13 @@ async function executeAnalysisPipeline(
     result = recalculateWithLiveUrlForensics(result, enrichedUrls);
   }
 
-  const wantsLlm =
-    body.aiConfig?.provider !== 'ml-only' &&
-    Boolean(
-      body.aiConfig?.apiKey?.trim() ||
-        process.env.GEMINI_API_KEY?.trim() ||
-        process.env.OPENAI_API_KEY?.trim() ||
-        process.env.GROQ_API_KEY?.trim()
+  const resolvedLlm = resolveProviderAndKey(body.aiConfig);
+  if (resolvedLlm.provider !== 'ml-only' && resolvedLlm.apiKey) {
+    onStage?.(
+      resolvedLlm.provider === 'adaption'
+        ? `Calling Adaption Labs Responses API (${resolvedLlm.model})...`
+        : `Running live ${resolvedLlm.provider.toUpperCase()} reasoning (${resolvedLlm.model})...`
     );
-
-  if (wantsLlm) {
-    onStage?.('Running live generative LLM synthesis grounded in telemetry...');
   }
 
   result = await enhanceAnalysisWithLlm({
